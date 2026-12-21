@@ -5,3 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
+
+[[test]]
+name = "security"
+path = "src/checks/security.rs"
