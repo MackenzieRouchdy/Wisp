@@ -1,0 +1,128 @@
+# Reproducible security checks
+
+From the repository root, run:
+
+```sh
+python3 src/checks/security.py --rootfs /path/to/alpine
+```
+
+From `src`, use `python3 checks/security.py --rootfs /path/to/alpine`.
+
+The command checks tools and the trusted Alpine fixture, tests static C/pthread
+linking and execution, builds the Rust launcher offline in temporary storage,
+runs its fast unit tests, and starts a temporary delegated user systemd service.
+It prepares a disposable copy of the supplied rootfs, compiles the bounded C
+probes, and runs all kernel tests. The input rootfs is not changed or downloaded.
+No sudo, system service, persistent controller changes, or external network
+service is required. The transient service has a two-minute watchdog and is
+collected after completion.
+
+A successful run currently reports 15 unit tests and 17 grouped kernel cases.
+The grouped cases contain multiple assertions and syscall/path/socket checks;
+the case count is not a count of all possible attacks.
+
+## Requirements and failure behavior
+
+- Linux with unprivileged user, mount, PID, IPC, UTS, and network namespaces.
+- Rootless overlayfs on the temporary backing filesystem, procfs, and tmpfs.
+- cgroup v2 with delegated CPU, memory, and PID controllers, writable child
+  cgroups, `cgroup.kill`, swap limits, OOM grouping, and the queried statistics.
+- `no_new_privs`, capability/securebits operations, `close_range`, seccomp BPF,
+  and Landlock ABI 5 or newer.
+- Python 3.9+, Cargo/Rust (edition 2024 support), util-linux `unshare`, a C
+  compiler with static libc and pthread support, and a trusted Alpine rootfs
+  with BusyBox/nslookup. The runtime itself does not require Alpine, but these
+  fixtures and assertions do.
+- An active user systemd manager with delegation, or an explicitly supplied
+  prepared cgroup parent. Its subtree must be reserved for these checks.
+
+Unavailable prerequisites or required protections cause a nonzero result.
+Python assertions must be enabled: `-O` and `PYTHONOPTIMIZE` are rejected.
+The suite does not run stress probes after a failed runtime preflight.
+ARM64 has been tested. x86-64 runtime validation remains pending.
+
+On systems without a suitable user systemd session, prepare delegation as
+explained in `RESOURCE_LIMITS.md` and run inside that delegated environment:
+
+```sh
+python3 src/checks/security.py --rootfs /path/to/alpine \
+  --cgroup-parent /sys/fs/cgroup/path/to/delegated-group
+```
+
+`--binary /path/to/wisp` tests an existing build and records that unit tests
+were not run by the driver. Full unit tests are otherwise automatic. Use
+`--report /path/to/report.json` to choose the report location outside the input
+rootfs. The default is `security-report.json` in the working directory.
+
+## Cargo entry point
+
+The real-kernel suite is also registered as a Cargo integration test:
+
+```sh
+WISP_TEST_ROOTFS=/path/to/alpine \
+  cargo test --test security -- --nocapture
+```
+
+Cargo builds the Wisp runtime and the integration test launches the same driver with
+that binary. Optionally set `WISP_TEST_CGROUP` for existing delegation and
+`WISP_SECURITY_REPORT` for the JSON report path. This integration test is
+not ignored: missing configuration or prerequisites fail. `cargo test` includes
+it and therefore needs the same environment. For fast unit checks only, use:
+
+```sh
+cargo test --bin wisp
+```
+
+## Coverage
+
+| Case | Required observation |
+| --- | --- |
+| Runtime preflight | Limits read back exactly; namespace/mount/hardening setup succeeds |
+| Networking | Own netns; real host TCP and abstract UNIX listeners inaccessible; IPv4/IPv6, DNS, LAN/metadata and alternate socket transports denied |
+| Host file/proc access | A real host sentinel remains hidden through absolute paths, symlinks, `..`, `/proc/self/root`, `/proc/1/root`; host process environment is absent |
+| Privileges and kernel surface | All capability sets empty after exec, including a setuid-marked exec; attempts to regain privileges or clear parent-death protection fail; selected syscalls denied; normal fork/exec/threads still work |
+| File descriptors/environment | Extra inherited file/socket descriptors closed; socket stdio rejected; host environment sentinel removed |
+| Filesystem policy | Writes/truncate/remove/rename outside allowed paths denied, including symlink and traversal attempts; explicitly granted writable paths work |
+| Invocation | Arguments remain literal; stdin works; command and missing-executable statuses propagate |
+| Devices and overlay | Exactly four working devices; changes disappear; complete base fixture contents/modes remain unchanged |
+| PID exhaustion | At most 64 fork attempts reach a configured 16-task limit and increment PID-limit events |
+| Memory exhaustion | Bounded 128 MiB allocation under a 32 MiB cap produces cgroup OOM events |
+| CPU and timeout | CPU statistics report throttling; wall-clock timeout kills the group |
+| Missing/altered limits | Disabled controllers or kernel-rounded settings fail before a marker workload can run |
+| Setup failures | Missing writable directory or invalid device directory aborts and cleans prepared resources |
+| Missing hardening | Process-local test filters deny Landlock/seccomp installation; marker workload never runs |
+| Missing network namespace | Process-local filter denies `unshare(CLONE_NEWNET)`; marker workload never runs |
+| Descendants | Four detached children that ignore termination signals disappear on normal PID-1 exit and group timeout |
+| Catchable interruption | SIGINT/SIGTERM/SIGHUP return 130/143/129, stop detached descendants and remove cgroup/storage |
+| Startup cancellation | SIGTERM after backing-directory creation cleans partially prepared state; exact interrupted instruction is scheduling dependent |
+| Uncatchable termination | SIGKILL stops descendants through the helper parent-death chain; external guardian explicitly recovers remaining cgroup/storage |
+
+The table splits some grouped cases to explain individual assertions.
+Networking uses documentation addresses and a host-local listener; it needs no
+reachable internet or metadata endpoint. Local UNIX socket pairs must still work.
+
+## Reports and cleanup
+
+The JSON report records status, completed case names/times, failure traceback,
+kernel/architecture, base release, compiler/Rust versions where available, binary
+hash, and hashes of the Rust/Python/C test sources. It records the failing status
+rather than reusing an older report. Builds and fixture copies are temporary;
+user services and controllers exist only within the new delegated unit.
+
+The suite guardian tracks the Wisp runtimes it starts. On a test exception or host
+watchdog timeout it kills only those wisps/groups, waits for emptiness, and
+removes their backing directories without following directory symlinks. It
+checks for leaks after individual cases. SIGKILL recovery is an explicit test
+step, not a claim that a killed process can execute cleanup. Seccomp blocks
+`PR_SET_PDEATHSIG` changes after setup, and preflight requires the setup child to
+retain SIGKILL parent-death protection. Descendants cannot disable the namespace
+init's death protection through that interface. The kernel must
+confirm emptiness before storage is removed. If processes remain unkillable or
+permissions prevent cleanup, the run fails and artifacts may remain for manual
+inspection. Killing the entire test runner/service with SIGKILL or crashing the
+host can also leave fixtures or backing files.
+
+These tests exercise concrete failure cases; they do not prove the sandbox
+cannot escape. Kernel vulnerabilities, hardware side channels, exhaustive syscall
+coverage, fuzzing, and independent review are outside this suite's current claim.
+See `THREAT_MODEL.md` for the intended boundary and remaining work.
