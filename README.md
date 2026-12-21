@@ -20,23 +20,62 @@ There are no published performance comparisons yet.
 - Cleanup on normal exit, timeout, INT/TERM/HUP, and tested descendant containment
   after supervisor death. SIGKILL still requires external recovery of artifacts.
 - One-command security checks with disposable fixtures and JSON reports.
+- A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
+  results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
 
 ## Architecture
 
-```text
-Wisp supervisor (host)
-  ├─ validates configuration and creates temporary backing storage
-  ├─ configures a per-run cgroup and verifies limit readback
-  └─ starts a cgroup-confined setup child through unshare
-       ├─ creates isolated namespaces and maps your UID/GID to internal UID/GID 0
-       ├─ mounts overlayfs, private procfs, and minimal devices
-       ├─ pivots into the prepared root and detaches the old host root
-       ├─ closes inherited handles and applies mandatory hardening
-       └─ executes the requested command
+```mermaid
+flowchart TB
+    subgraph host["Host Linux — one shared kernel"]
+        caller["Unprivileged caller"]
+        parent["Wisp parent / supervisor<br/>Validate configuration; create and verify cgroup limits<br/>Wait for exit; enforce timeout and cancellation<br/>Outside the per-run cgroup"]
+        base["Trusted base rootfs<br/>Read-only lower layer"]
+        backing["Temporary backing storage<br/>Fresh upper, work and merged directories per run"]
 
-Supervisor waits → enforces timeout/cancellation → kills remaining tasks
-                 → verifies cgroup emptiness → removes backing storage
+        subgraph limits["Per-run cgroup v2 — CPU, memory/swap and PID limits"]
+            helper["Child helper → unshare<br/>Already in the cgroup before unshare executes"]
+
+            subgraph sandbox["Sandbox child view — private user, PID, mount, IPC, UTS and network namespaces"]
+                child["Rust setup child<br/>PID 1 inside; mapped UID/GID 0<br/>Verify network isolation"]
+                mounts["Mount overlayfs, private /proc<br/>and minimal /dev"]
+                pivot["pivot_root into the overlay<br/>Detach the old host root"]
+                hardening["Close extra inherited file descriptors<br/>Set no_new_privs; drop capabilities<br/>Apply Landlock path rules and seccomp filter"]
+                command["Requested command<br/>Same process and PID 1 after exec"]
+                descendants["Optional workload descendants<br/>Inherit namespaces, cgroup and restrictions"]
+            end
+        end
+
+        cleanup["Parent finishes the run<br/>Kill remaining tasks; verify cgroup is empty<br/>Read optional stats; remove cgroup and backing storage"]
+
+        caller -->|"invoke wisp"| parent
+        parent -->|"prepare"| backing
+        parent -->|"fork; helper joins cgroup before exec"| helper
+        helper -->|"create namespaces and UID/GID maps; fork"| child
+        child --> mounts
+        base -.->|"read-only lower layer"| mounts
+        backing -.->|"disposable writable layer"| mounts
+        mounts --> pivot
+        pivot --> hardening
+        hardening -->|"exec replaces the program"| command
+        command -->|"fork / spawn"| descendants
+        command -->|"exit status via unshare"| cleanup
+        parent -.->|"timeout or cancellation"| cleanup
+    end
 ```
+
+The boxes show containment; the arrows show setup and lifecycle steps. The
+helper joins the cgroup **before** executing `unshare`, so namespace creation
+and filesystem setup are already subject to resource limits. The setup,
+mount, pivot, hardening, and command nodes represent stages of the same sandbox
+child. `exec` replaces its program while preserving its PID, namespaces,
+cgroup membership, and restrictions.
+
+UID/GID 0 is mapped inside the user namespace; the workload has no host-root
+privileges and its capabilities are dropped before execution. Its network
+namespace has only a down loopback interface and no external connectivity.
+The parent supervises the run from outside the per-run cgroup. All processes
+still use the host kernel.
 
 The Rust setup child starts before changing roots, so Wisp can use an Alpine
 rootfs even when Wisp itself is linked against the host's glibc. `unshare` handles
@@ -108,8 +147,10 @@ bounded. The base rootfs and caller configuration are trusted. Do not deploy it
 as a boundary for hostile multi-tenant workloads based on these tests alone.
 
 OCI image import/configuration, workspace mounts, artifact export, network
-allowlists, broad compatibility testing, persistent crash recovery, and
-reproducible performance comparisons remain future work.
+allowlists, broad compatibility testing, and persistent crash recovery remain
+future work. The initial latency benchmark runner is available; broader runtime
+comparisons, memory/throughput measurements, and published performance results
+remain future work.
 
 ## Documentation
 
