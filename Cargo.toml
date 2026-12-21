@@ -3,6 +3,9 @@ name = "wisp"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+description = "A rootless Linux sandbox for disposable command execution"
+repository = "https://github.com/MackenzieRouchdy/Wisp"
+readme = "README.md"
 
 [dependencies]
 
