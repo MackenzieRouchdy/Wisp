@@ -1,0 +1,10 @@
+/target/
+**/__pycache__/
+*.py[cod]
+/security-report*.json
+/src/main.rs.save
+.agents/
+.codex/
+.aws/
+.env
+.env.*
