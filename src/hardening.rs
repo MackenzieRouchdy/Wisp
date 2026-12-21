@@ -8,6 +8,42 @@ const WRITE_DIR: u64 = HANDLED & !((1 << 6) | (1 << 11) | (1 << 15));
 const WRITE_DEVICE: u64 = (1 << 1) | (1 << 2) | (1 << 14);
 const SECUREBITS: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128;
 
+#[repr(C, packed)]
+struct PathRule { access: u64, parent_fd: i32 }
+fn landlock_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> Result<(), String> {
+    let file = OpenOptions::new().read(true).custom_flags(0x200000).open(path)
+        .map_err(|e| format!("open Landlock path {}: {e}", path.display()))?;
+    let rule = PathRule { access, parent_fd: file.as_raw_fd() };
+    sys::checked(unsafe { sys::syscall(sys::SYS_LANDLOCK_ADD, ruleset.as_raw_fd(), 1_u32, &rule, 0_u32) },
+        &format!("add Landlock rule {}", path.display()))?;
+    Ok(())
+}
+
+fn apply_landlock(writable: &[PathBuf]) -> Result<(), String> {
+    let abi = sys::checked(unsafe {
+        sys::syscall(sys::SYS_LANDLOCK_CREATE, std::ptr::null::<u8>(), 0_usize, 1_u32)
+    }, "query required Landlock support")?;
+    if abi < 5 { return Err(format!("Landlock ABI 5 or newer required; kernel reports {abi}")); }
+    let mask = HANDLED;
+    let fd = sys::checked(unsafe {
+        sys::syscall(sys::SYS_LANDLOCK_CREATE, &mask, size_of::<u64>(), 0_u32)
+    }, "create Landlock filesystem ruleset")?;
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    landlock_rule(&ruleset, Path::new("/"), READ)?;
+    for path in writable {
+        if !fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(format!("writable path {} must exist and be a directory", path.display()));
+        }
+        landlock_rule(&ruleset, path, WRITE_DIR)?;
+    }
+    for device in ["null", "zero", "random", "urandom"] {
+        landlock_rule(&ruleset, &Path::new("/dev").join(device), WRITE_DEVICE)?;
+    }
+    sys::checked(unsafe { sys::syscall(sys::SYS_LANDLOCK_RESTRICT, ruleset.as_raw_fd(), 0_u32) },
+        "enforce Landlock filesystem policy")?;
+    Ok(())
+}
+
 fn drop_capabilities(last: u32) -> Result<(), String> {
     sys::prctl_checked(28, SECUREBITS, "lock securebits against UID-0 capability restoration")?;
     sys::prctl_checked(47, 4, "clear ambient capabilities")?;
@@ -40,7 +76,7 @@ fn verify_capabilities(last: u32) -> Result<(), String> {
     Ok(())
 }
 
-pub fn apply(_writable: &[PathBuf]) -> Result<(), String> {
+pub fn apply(writable: &[PathBuf]) -> Result<(), String> {
     // Nothing except stdin/stdout/stderr may retain a handle into the host.
     for fd in 0..3 {
         if let Ok(metadata) = fs::metadata(format!("/proc/self/fd/{fd}")) {
@@ -61,6 +97,7 @@ pub fn apply(_writable: &[PathBuf]) -> Result<(), String> {
     }
     drop_capabilities(last)?;
     verify_capabilities(last)?;
+    apply_landlock(writable)?;
     let mut parent_death_signal = 0_i32;
     sys::checked(unsafe {
         sys::prctl(2, &mut parent_death_signal, 0_u64, 0_u64, 0_u64)
