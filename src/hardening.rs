@@ -10,6 +10,69 @@ const SECUREBITS: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128;
 
 #[repr(C, packed)]
 struct PathRule { access: u64, parent_fd: i32 }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Filter { code: u16, jt: u8, jf: u8, k: u32 }
+#[repr(C)]
+struct Program { len: u16, filter: *const Filter }
+fn instruction(code: u16, jt: u8, jf: u8, k: u32) -> Filter { Filter { code, jt, jf, k } }
+
+fn seccomp_program() -> Vec<Filter> {
+    let mut p = vec![
+        instruction(0x20, 0, 0, 4), // load seccomp_data.arch
+        instruction(0x15, 1, 0, sys::AUDIT_ARCH),
+        instruction(0x06, 0, 0, 0x80000000), // kill wrong architecture/compat ABI
+        instruction(0x20, 0, 0, 0), // load syscall number
+        instruction(0x35, 0, 1, 0x40000000), // also reject x32 syscall numbers
+        instruction(0x06, 0, 0, 0x80000000),
+        instruction(0x15, 0, 1, 435), // clone3: libc may fall back to clone
+        instruction(0x06, 0, 0, 0x00050000 | 38), // ENOSYS
+    ];
+    for number in sys::DENIED_SYSCALLS.iter().chain(sys::COMMON_DENIED) {
+        p.push(instruction(0x15, 0, 1, *number));
+        p.push(instruction(0x06, 0, 0, 0x00050000 | 1)); // EPERM
+    }
+    // Limit socket families so transports such as VSOCK cannot bypass the
+    // disconnected IP namespace. UNIX sockets remain available for local IPC.
+    p.extend([
+        instruction(0x15, 1, 0, sys::SYS_SOCKET),
+        instruction(0x15, 0, 6, sys::SYS_SOCKETPAIR),
+        instruction(0x20, 0, 0, 16),
+        instruction(0x15, 3, 0, 1), // AF_UNIX
+        instruction(0x15, 2, 0, 2), // AF_INET
+        instruction(0x15, 1, 0, 10), // AF_INET6
+        instruction(0x06, 0, 0, 0x00050000 | 1),
+        instruction(0x06, 0, 0, 0x7fff0000),
+        instruction(0x15, 0, 4, sys::SYS_PRCTL),
+        instruction(0x20, 0, 0, 16),
+        instruction(0x15, 0, 1, 1), // PR_SET_PDEATHSIG must remain locked
+        instruction(0x06, 0, 0, 0x00050000 | 1),
+        instruction(0x06, 0, 0, 0x7fff0000),
+        instruction(0x15, 0, 3, sys::SYS_CLONE),
+        instruction(0x20, 0, 0, 16), // low 32 bits of clone flags, both native ABIs
+        instruction(0x45, 0, 1, 0x7e020000), // namespace creation flags
+        instruction(0x06, 0, 0, 0x00050000 | 1),
+        instruction(0x06, 0, 0, 0x7fff0000), // allow remaining calls
+    ]);
+    p
+}
+
+fn apply_seccomp() -> Result<(), String> {
+    let filter = seccomp_program();
+    let program = Program { len: filter.len() as u16, filter: filter.as_ptr() };
+    sys::checked(unsafe { sys::syscall(sys::SYS_SECCOMP, 1_u32, 0_u32, &program) },
+        "install required seccomp filter")?;
+    if sys::prctl_checked(21, 0, "verify seccomp")? != 2 {
+        return Err("seccomp filter mode was not enabled".into());
+    }
+    // A harmless unshare(0) would succeed without a filter. It must be denied.
+    let result = unsafe { sys::syscall(sys::SYS_UNSHARE, 0_u64) };
+    if result != -1 || std::io::Error::last_os_error().raw_os_error() != Some(1) {
+        return Err("seccomp unshare(0) enforcement probe failed".into());
+    }
+    Ok(())
+}
+
 fn landlock_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> Result<(), String> {
     let file = OpenOptions::new().read(true).custom_flags(0x200000).open(path)
         .map_err(|e| format!("open Landlock path {}: {e}", path.display()))?;
@@ -98,6 +161,7 @@ pub fn apply(writable: &[PathBuf]) -> Result<(), String> {
     drop_capabilities(last)?;
     verify_capabilities(last)?;
     apply_landlock(writable)?;
+    apply_seccomp()?;
     let mut parent_death_signal = 0_i32;
     sys::checked(unsafe {
         sys::prctl(2, &mut parent_death_signal, 0_u64, 0_u64, 0_u64)
@@ -113,3 +177,69 @@ pub fn apply(writable: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn evaluate(arch: u32, nr: u32, argument0: u32) -> u32 {
+        let p = seccomp_program();
+        let mut a = 0;
+        let mut pc = 0;
+        loop {
+            let i = p[pc];
+            match i.code {
+                0x20 => a = match i.k { 0 => nr, 4 => arch, 16 => argument0, _ => panic!("offset") },
+                0x15 | 0x35 | 0x45 => {
+                    let yes = match i.code { 0x15 => a == i.k, 0x35 => a >= i.k, _ => a & i.k != 0 };
+                    pc += if yes { i.jt } else { i.jf } as usize;
+                }
+                0x06 => return i.k,
+                _ => panic!("instruction"),
+            }
+            pc += 1;
+        }
+    }
+    #[test]
+    fn filter_rejects_other_abis_and_sensitive_calls() {
+        assert_eq!(evaluate(0, 0, 0), 0x80000000);
+        assert_eq!(evaluate(sys::AUDIT_ARCH, 0x40000000, 0), 0x80000000);
+        for n in sys::DENIED_SYSCALLS.iter().chain(sys::COMMON_DENIED) {
+            assert_eq!(evaluate(sys::AUDIT_ARCH, *n, 0), 0x00050001, "syscall {n}");
+        }
+        assert_eq!(evaluate(sys::AUDIT_ARCH, 435, 0), 0x00050026);
+    }
+    #[test]
+    fn filter_permits_normal_clone_but_rejects_each_namespace_flag() {
+        assert_eq!(evaluate(sys::AUDIT_ARCH, sys::SYS_CLONE, 17), 0x7fff0000);
+        assert_eq!(evaluate(sys::AUDIT_ARCH, sys::SYS_CLONE, 0x100 | 0x10000), 0x7fff0000);
+        for flag in [0x20000, 0x2000000, 0x4000000, 0x8000000, 0x10000000, 0x20000000, 0x40000000] {
+            assert_eq!(evaluate(sys::AUDIT_ARCH, sys::SYS_CLONE, flag), 0x00050001);
+        }
+    }
+    #[test]
+    fn kernel_struct_layouts_match_the_linux_uapi() {
+        assert_eq!(size_of::<PathRule>(), 12);
+        assert_eq!(size_of::<Filter>(), 8);
+        assert_eq!(size_of::<Program>(), 16);
+        assert_eq!(size_of::<sys::CapHeader>(), 8);
+        assert_eq!(size_of::<sys::CapData>(), 12);
+    }
+    #[test]
+    fn filter_restricts_socket_families() {
+        for syscall in [sys::SYS_SOCKET, sys::SYS_SOCKETPAIR] {
+            for family in [1, 2, 10] {
+                assert_eq!(evaluate(sys::AUDIT_ARCH, syscall, family), 0x7fff0000);
+            }
+            for family in [0, 16, 17, 40, 44, u32::MAX] {
+                assert_eq!(evaluate(sys::AUDIT_ARCH, syscall, family), 0x00050001);
+            }
+        }
+    }
+    #[test]
+    fn filter_locks_parent_death_signal_but_allows_other_prctl_operations() {
+        assert_eq!(evaluate(sys::AUDIT_ARCH, sys::SYS_PRCTL, 1), 0x00050001);
+        for option in [2, 21, 23, 27, 38, 39, 47] {
+            assert_eq!(evaluate(sys::AUDIT_ARCH, sys::SYS_PRCTL, option), 0x7fff0000);
+        }
+    }
+
+}
