@@ -1,3 +1,4 @@
+mod hardening;
 mod cgroup;
 mod linux;
 mod cli;
