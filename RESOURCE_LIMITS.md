@@ -1,0 +1,126 @@
+# Configurable resource limits
+
+Every run enforces memory, swap, PID, CPU, and wall-clock limits. There is no
+fallback that runs a workload with missing limits.
+
+```sh
+cargo run -- --rootfs /path/to/alpine \
+  --cgroup-parent /sys/fs/cgroup/path/to/delegated-group \
+  --memory 256MiB --swap 0 --pids 64 \
+  --cpu-percent 50 --timeout-ms 5000 --stats \
+  -- /bin/sh -c 'echo hello'
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--memory` | `512MiB` | `memory.max`, including sandbox setup and descendants |
+| `--swap` | `0` | Additional swap allowance via `memory.swap.max` |
+| `--pids` | `128` | Processes and threads, including `unshare` and setup helpers |
+| `--cpu-percent` | `100` | CPU quota: 100 is one CPU; 50 is half a CPU |
+| `--timeout-ms` | `30000` | Elapsed time, including setup; expiry kills the whole cgroup |
+| `--cgroup-parent` | Current cgroup | Delegated directory where a per-run child cgroup is created |
+| `--writable` | `/tmp`, `/workspace` | Grant additional writable sandbox directories (repeatable) |
+| `--net` | `deny` | Require a fresh disconnected network namespace; only deny is supported |
+| `--stats` | Off | Print memory peak, memory/PID events, and CPU counters to stderr |
+
+Memory and swap accept integer bytes or the case-sensitive suffixes `KiB`,
+`MiB`, and `GiB`. Use page-aligned memory values such as whole MiB: the runtime
+rejects limits whose kernel readback differs from the requested value. CPU
+percent accepts integers from 1 through 100000, using a 100 ms period. Timeouts
+range from 1 ms through one day. Other than swap, zero limits are rejected.
+Ancestor cgroups may impose stricter limits; a requested quota is an upper
+bound, not a reservation. Statistics include setup work.
+
+## Preflight
+
+Use the same configuration with `--check` instead of a workload:
+
+```sh
+cargo run -- --rootfs /path/to/alpine \
+  --cgroup-parent /sys/fs/cgroup/path/to/delegated-group \
+  --memory 256MiB --pids 64 --cpu-percent 50 --timeout-ms 5000 --check
+```
+
+The runtime validates arguments and rootfs directories; requires enabled CPU,
+memory, and PID controllers; creates a fresh cgroup; writes and reads back every
+limit; and checks the required statistics and kill interfaces. The child joins
+that group before any namespace or mount setup tool executes. A failed cgroup
+assignment aborts startup.
+
+The trusted Rust setup then exercises namespaces, the read-only base bind,
+overlayfs, private procfs, and the four device mounts, including device I/O. It
+requires `no_new_privs`, empty capability sets, seccomp, Landlock ABI >= 5, and
+an isolated network namespace with only a down loopback interface.
+Every normal run performs these checks before executing the requested command.
+`--check` performs the same setup and exits without executing a rootfs program.
+Only `unshare` is required as an external host setup utility. See `HARDENING.md`
+for the filesystem policy and protection details.
+
+The synchronization uses Rust's `Command::spawn` error pipe: the forked child
+writes `0` to a pre-opened `cgroup.procs` descriptor in a `pre_exec` callback.
+This joins the configured cgroup before `unshare` is executed, so its descendants
+inherit the limits. The Rust parent remains outside the sandbox cgroup.
+
+No preflight can guarantee that the host remains unchanged afterward. Kernel
+failures during actual setup still abort execution. This is not a complete
+security boundary: network allowlists, broader security tests, and independent
+review are pending. Filesystem storage on disk is not capped by these resource limits.
+The parent itself is not subject to the per-sandbox limits.
+Cleanup runs on completion, timeout, handled setup errors, and SIGINT/SIGTERM/
+SIGHUP interruption. Interruptions return 128 plus the signal number. SIGKILL
+cannot execute cleanup: the helper parent-death chain stops descendants on the
+tested host, while backing files/cgroups require external recovery. If process
+termination cannot be confirmed, backing storage is retained rather than deleted.
+See `SECURITY_TESTS.md` and `THREAT_MODEL.md`.
+
+## Delegation on a systemd user session
+
+A regular login scope often does not delegate controllers. The Wisp runtime reports
+that condition instead of enabling controllers or changing the host's cgroup
+layout automatically. An explicitly supplied parent must be on `/sys/fs/cgroup`,
+have writable child cgroups, and have `cpu memory pids` enabled in
+`cgroup.subtree_control`. The Wisp runtime must also have permission to migrate its
+child from its current cgroup into that subtree.
+
+A transient user service is one way to establish a delegated environment. On
+systemd versions supporting controller-specific delegation:
+
+```sh
+systemd-run --user --wait --pipe --collect \
+  -p 'Delegate=cpu memory pids' \
+  /bin/sh -c '
+    set -eu
+    relative=$(sed -n "s/^0:://p" /proc/self/cgroup)
+    parent="/sys/fs/cgroup$relative"
+    mkdir "$parent/manager"
+    echo $$ > "$parent/manager/cgroup.procs"
+    echo "+cpu +memory +pids" > "$parent/cgroup.subtree_control"
+    exec /absolute/path/to/wisp --rootfs /path/to/alpine \
+      --cgroup-parent "$parent" --check
+  '
+```
+
+The service's shell moves into `manager` before enabling controllers, satisfying
+the cgroup v2 rule that internal domain cgroups cannot contain processes. The
+user systemd manager must itself have the required controllers delegated by the
+host. This setup is not automatically performed by the Wisp runtime.
+
+## Checks
+
+```sh
+cargo test --bin wisp
+python3 src/checks/security.py --rootfs /path/to/alpine
+```
+
+The first command runs fast unit checks. The second builds in temporary storage,
+prepares delegation and disposable fixtures, and runs the bounded real-kernel
+suite with a JSON report. `cargo test --test security` is also available with
+`WISP_TEST_ROOTFS` set. It is not ignored: `cargo test` now includes that
+integration test and needs the same configuration. See `SECURITY_TESTS.md` for
+prerequisites, coverage, reports, and existing-delegation options.
+
+Exit statuses are the workload's status, `124` for timeout, `125` for wisp
+errors, `128 + signal` for handled interruption, and `2` for invalid CLI arguments. External utilities can report their own
+setup failure status. `--stats` prints to stderr; stdout remains the workload's.
+
+Kernel reference: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
