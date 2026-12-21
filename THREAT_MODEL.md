@@ -1,0 +1,53 @@
+# Threat model (experimental)
+
+The runtime executes commands on the host Linux kernel with rootless namespaces,
+a read-only base plus disposable overlay, cgroup resource limits, capability
+removal, no_new_privs, Landlock filesystem restrictions, seccomp, and a disconnected
+network namespace. The parent supervisor remains outside the sandbox's cgroup.
+It rejects unavailable required controls rather than running a weaker fallback.
+
+## Intended boundary
+
+A workload may attempt to read host files/processes, modify forbidden paths,
+regain privileges, use blocked kernel interfaces, exhaust memory/PIDs/CPU, retain
+descendants, or reach host/network services. The controls are intended to contain
+those behaviors under the documented policy. `SECURITY_TESTS.md` records the
+specific cases tested; passing them is not an exhaustive security argument.
+
+The caller, wisp and its dependencies, unpacked base rootfs, host kernel and
+administrator, and delegation setup are trusted. The base must not contain
+secrets and must not be modified concurrently. No protection is claimed against
+another hostile host process running as the same user. The runtime must not be
+used as a privileged setuid wisp. The caller controls arguments, writable
+path grants, and standard streams; intentional I/O through a supplied pipe/file
+is authorized access. Socket/directory stdio is rejected and other inherited
+file descriptors are closed.
+
+## Limits and exclusions
+
+- The workload shares the host kernel. Kernel zero-days and other kernel bugs
+  capable of bypassing these mechanisms require a stronger boundary such as a
+  VM; namespaces and filters do not provide that guarantee.
+- The seccomp profile is a selected syscall denylist. It is not exhaustive and
+  requires review as kernels and workloads evolve. Alternative syscall ABIs are
+  rejected. ARM64 has runtime test coverage; x86-64 still needs validation.
+- Landlock handles filesystem operations through ABI 5. It does not make every
+  metadata operation immutable. Rootfs files are readable; extra `--writable`
+  grants intentionally broaden write access. Overlay changes are discarded but
+  currently cannot be exported or diffed through the CLI.
+- Networking is deny-only. No DNS/hostname allowlist or proxy mode exists.
+  Namespace isolation does not prohibit data flow through caller-supplied stdio.
+- Memory/swap/PID/CPU limits cover the child group, including setup. Disk storage,
+  parent memory/CPU, global kernel memory outside cgroup accounting, all I/O
+  pressure, and side channels are not comprehensively bounded.
+- Catchable interruption (INT/TERM/HUP) uses parent cleanup. If the parent is
+  SIGKILLed, its helper's parent-death chain stops descendants on the tested host;
+  the setup child verifies that protection and seccomp prevents changing it.
+  Backing files/cgroups still need an external supervisor to recover them. A
+  supervisor crash, unkillable tasks, or host failure can leave artifacts.
+- There is no image registry/build service, OCI lifecycle conformance claim,
+  broad image compatibility matrix, production security review, or published
+  performance result yet.
+
+Keep hostile experiments on dedicated test machines until the remaining review,
+portability testing, and adversarial coverage support a stronger claim.
