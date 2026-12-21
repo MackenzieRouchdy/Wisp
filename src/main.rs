@@ -1,3 +1,4 @@
+mod signals;
 mod child;
 mod network;
 mod hardening;
