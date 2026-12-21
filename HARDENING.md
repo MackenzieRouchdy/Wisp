@@ -1,0 +1,108 @@
+# Child hardening
+
+Wisp uses a trusted Rust child for mount setup, `pivot_root`, hardening,
+and execution. It starts that executable while the host root is still visible,
+so a glibc-linked wisp can prepare an Alpine/musl rootfs. Mounts no longer
+require shell scripts or mount utilities inside the rootfs. The parent still
+uses util-linux `unshare` to create namespaces and configure UID/GID maps.
+
+Every normal run and `--check` requires all four protections below. There is no
+option that silently disables a protection. `--check` performs the native setup
+and hardening and then exits without executing any rootfs program.
+
+## Execution order
+
+1. The parent installs catchable-signal handlers and configures a cgroup and
+   temporary overlay directories.
+2. The forked child requests SIGKILL if its parent dies, checks the parent PID to
+   cover the setup race, and joins the cgroup before executing `unshare`.
+3. `unshare` starts the Rust setup child as PID 1 in the new namespaces,
+   including a fresh network namespace. It verifies isolated interfaces/routes
+   before filesystem setup and again after hardening.
+4. The child mounts the read-only base, overlay, procfs, and minimal devices.
+5. It pivots into the overlay and detaches the old host root.
+6. It rejects directory/socket descriptors in standard streams and closes all inherited
+   descriptors above 2 using `close_range`.
+7. It enables and verifies `no_new_privs`.
+8. It locks securebits, clears ambient capabilities, drops the bounding set,
+   clears effective/permitted/inheritable capabilities, and verifies the result.
+9. It creates and enforces the Landlock filesystem ruleset.
+10. It installs and verifies seccomp, including an `unshare(0)` denial probe.
+11. It verifies SIGKILL parent-death protection, checks device I/O after
+    restriction, then executes the requested command.
+
+The child starts with a clean environment containing only a fixed `PATH` and
+`LANG=C`. The parent does not receive these restrictions. Stdin/stdout/stderr are
+intentionally inherited; they can carry access granted by the caller, such as
+an already-open output file. Socket streams are rejected to prevent inherited
+host connectivity. Do not supply sensitive descriptors as streams.
+
+## Filesystem policy
+
+The mounted rootfs is readable and executable. Writes, creation, deletion,
+renaming/linking, and truncation are allowed beneath `/tmp` and `/workspace`.
+These two directories are prepared in the temporary overlay if absent.
+
+Use repeatable `--writable /absolute/sandbox/path` options to grant additional
+writable directories. Additional paths must exist and be directories. Relative
+paths and paths containing `..` are rejected. Granting `/` permits changes
+throughout the rootfs view and deliberately broadens the policy; it still does
+not mutate the original base layer. Landlock rules resolve filesystem objects,
+so a symlink under `/workspace` cannot grant write access to `/etc`.
+
+Only the four provided device files receive separate write permissions. The
+policy never grants creation of character/block devices or driver-specific
+device ioctls. Landlock ABI 5 or newer is mandatory; the ruleset handles all
+filesystem rights through ABI 5, including cross-directory references,
+truncation, and device ioctl restrictions. Newer ABI features are not claimed.
+
+Landlock does not mediate every filesystem operation: metadata operations such
+as chmod are outside this policy's coverage. It is not a guarantee that all
+metadata outside writable directories is immutable. Files readable within the
+rootfs are intentionally accessible; do not put secrets in the base image.
+
+## Syscall policy
+
+The fixed seccomp profile denies selected mount/root-changing, namespace,
+ptrace, BPF, module/kernel-management, perf, keyring, process-memory, userfaultfd,
+and io_uring interfaces. It validates the native syscall architecture and kills
+compatibility-ABI calls, including x32 syscall numbers. Native `clone` permits
+normal processes/threads but rejects namespace flags. `clone3` returns `ENOSYS`
+so compatible libc implementations can fall back to `clone`. Socket families
+are limited to UNIX, IPv4, and IPv6; VSOCK, packet, and netlink sockets are denied.
+The filter also rejects `prctl(PR_SET_PDEATHSIG, ...)` so a workload cannot clear
+its namespace init's supervisor-death protection.
+
+This is a denylist, not a complete syscall allowlist or a proof against kernel
+bugs. New interfaces require review. The syscall numbers and structures are
+currently implemented for little-endian Linux ARM64 and x86-64; other targets
+fail compilation. Runtime checks have been performed on ARM64 only. The
+architecture-specific syscall tables need verification on real x86-64 hardware
+before claiming support there.
+
+## Checks and remaining work
+
+`cargo test --bin wisp` checks option handling, Linux UAPI structure sizes, filter decisions
+for denied calls/alternate ABIs, namespace-flag filtering, and cleanup.
+
+The opt-in `checks/verify_runtime.py` suite runs within a delegated environment
+as described in `RESOURCE_LIMITS.md`. Its static C probes verify empty capability
+sets after exec, failed attempts to restore privileges, seccomp syscall denials,
+Landlock path/truncation/link restrictions, working fork/exec/threads, descriptor
+and environment cleanup, plus the resource/device/overlay behavior. An inherited
+test filter blocks Landlock or seccomp installation to verify startup aborts
+without executing the workload. It changes no host-wide security settings.
+
+Default-deny network isolation is enforced; see `NETWORKING.md`. Allowlist modes,
+broader adversarial coverage, persistent recovery after supervisor crashes, and
+independent review remain pending. Catchable signals are handled; see
+`SECURITY_TESTS.md` for interruption and SIGKILL checks. This is
+an experimental runtime, not a verified boundary for hostile multi-tenant use.
+All workloads share the host kernel; protection against kernel zero-days is
+outside the design.
+
+References: [Landlock](https://docs.kernel.org/userspace-api/landlock.html),
+[seccomp](https://docs.kernel.org/userspace-api/seccomp_filter.html),
+[capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html),
+[no_new_privs](https://docs.kernel.org/userspace-api/no_new_privs.html),
+[parent-death signals](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html).
