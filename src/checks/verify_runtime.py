@@ -1,0 +1,285 @@
+"""Opt-in kernel checks; requires a delegated cgroup and a C compiler with static libc.
+Usage: python3 checks/verify_runtime.py BINARY ALPINE_ROOTFS CGROUP_PARENT
+"""
+import hashlib
+import json
+import platform
+import select
+import signal
+import time
+import traceback
+from suite_support import Suite
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+CASES = []
+LAST_CASE = time.monotonic()
+
+def passed(name):
+    global LAST_CASE
+    now = time.monotonic()
+    CASES.append({'name': name, 'status': 'pass', 'seconds': round(now - LAST_CASE, 4)})
+    LAST_CASE = now
+    print('PASS: ' + name, flush=True)
+
+def snapshot(root):
+    result = {}
+    for path in root.rglob('*'):
+        if path.is_symlink():
+            value = ('link', os.readlink(path))
+        elif path.is_file():
+            value = ('file', hashlib.sha256(path.read_bytes()).hexdigest())
+        elif path.is_dir():
+            value = ('dir',)
+        else:
+            value = ('special',)
+        result[str(path.relative_to(root))] = (path.lstat().st_mode, value)
+    return result
+
+def run_checks(binary, base, parent):
+    with tempfile.TemporaryDirectory(prefix='wisp-resource-test-') as temporary:
+        rootfs = Path(temporary) / 'alpine rootfs'
+        shutil.copytree(base, rootfs, symlinks=True)
+        for name in ['resource-probe', 'security-probe', 'network-probe', 'setuid-probe']:
+            (rootfs / 'bin' / name).unlink(missing_ok=True)
+        subprocess.run(['cc', '-static', '-O2', str(Path(__file__).with_name('resource_probe.c')),
+                        '-o', str(rootfs / 'bin/resource-probe')], check=True)
+        subprocess.run(['cc', '-static', '-pthread', '-O2', str(Path(__file__).with_name('security_probe.c')),
+                        '-o', str(rootfs / 'bin/security-probe')], check=True)
+        subprocess.run(['cc', '-static', '-O2', str(Path(__file__).with_name('network_probe.c')),
+                        '-o', str(rootfs / 'bin/network-probe')], check=True)
+        shutil.copyfile(rootfs / 'bin/security-probe', rootfs / 'bin/setuid-probe')
+        (rootfs / 'bin/setuid-probe').chmod(0o4755)
+        (rootfs / 'etc/resolv.conf').unlink(missing_ok=True)
+        (rootfs / 'etc/resolv.conf').write_text('nameserver 192.0.2.53\noptions attempts:1 timeout:1\n')
+        (rootfs / 'dev/base-only-marker').unlink(missing_ok=True)
+        (rootfs / 'dev/base-only-marker').write_text('must be hidden in sandbox')
+        failure_helper = Path(temporary) / 'deny-feature'
+        subprocess.run(['cc', '-O2', str(Path(__file__).with_name('deny_feature.c')), '-o', str(failure_helper)], check=True)
+        host_marker = Path(temporary) / 'host-only-marker'
+        host_marker.write_text('host sentinel: must not be visible in the sandbox')
+        baseline = snapshot(rootfs)
+        with Suite(parent) as suite:
+
+            def invoke(command=(), *, flags=(), expected=0, stdin=None, pass_fds=()):
+                args = [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                        '--memory', '32MiB', '--pids', '16', '--cpu-percent', '25',
+                        '--timeout-ms', '2000', '--stats', *flags]
+                if command:
+                    args += ['--', *command]
+                p = suite.execute(args, input=stdin, text=True, capture_output=True, timeout=8, pass_fds=pass_fds)
+                assert p.returncode == expected, (args, p.returncode, p.stdout, p.stderr)
+                assert not suite.groups(), 'cgroup leaked'
+                assert not suite.storage(), 'overlay storage leaked'
+                return p
+
+            invoke(flags=['--check'])
+            passed('configured preflight, assignment, and cleanup')
+            # A host listener makes isolation observable: a closed host port alone
+            # would not establish that host networking is inaccessible.
+            with socket.socket() as host_tcp, socket.socket(socket.AF_UNIX) as host_unix:
+                host_tcp.bind(('127.0.0.1', 0))
+                host_tcp.listen()
+                abstract_name = f'wisp-network-check-{os.getpid()}'
+                host_unix.bind('\0' + abstract_name)
+                host_unix.listen()
+                for flags in [[], ['--net', 'deny']]:
+                    p = invoke(['/bin/network-probe', str(host_tcp.getsockname()[1]), abstract_name], flags=flags)
+                    assert f'namespace={os.readlink("/proc/self/ns/net")}' not in p.stdout
+                    assert 'network_denied=1' in p.stdout
+                dns = invoke(['/bin/busybox', 'nslookup', '-timeout=1', '-retry=1',
+                              'sandbox-network-test.invalid', '192.0.2.53'], expected=1)
+                assert any(message in dns.stdout + dns.stderr for message in ['Network unreachable', 'Network is unreachable']), (dns.stdout, dns.stderr)
+                # Extra inherited sockets are closed before the workload is executed.
+                invoke(['/bin/security-probe', 'fds'], pass_fds=[host_tcp.fileno()])
+            # Even stdio must not smuggle a host socket into the isolated netns.
+            stream, peer = socket.socketpair()
+            with stream, peer:
+                p = suite.execute([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                    '--', '/bin/echo', 'MUST_NOT_EXECUTE'], stdout=stream, stderr=subprocess.PIPE, text=True, timeout=8)
+                assert p.returncode == 125 and 'standard stream is a directory or socket' in p.stderr
+                assert not suite.groups()
+                assert not suite.storage()
+            passed('isolated netns, host TCP/abstract sockets, IPv4/IPv6, LAN/metadata, DNS, raw/VSOCK sockets, and inherited sockets')
+            invoke(['/bin/security-probe', 'hostpaths', str(host_marker), str(os.getpid())])
+            assert host_marker.read_text() == 'host sentinel: must not be visible in the sandbox'
+            passed('host files and host proc are hidden through absolute paths, symlinks, traversal and proc root links')
+            for mode in ['state', 'inherit', 'setuid-exec', 'syscalls', 'files']:
+                invoke(['/bin/security-probe', mode])
+            with tempfile.TemporaryFile() as inherited:
+                os.environ['SANDBOX_HOST_SECRET_TEST'] = 'must not leak'
+                invoke(['/bin/security-probe', 'fds'], pass_fds=[inherited.fileno()])
+                del os.environ['SANDBOX_HOST_SECRET_TEST']
+            invoke(['/bin/sh', '-c', 'echo custom > /etc/allowed'], flags=['--writable', '/etc'])
+            passed('capability/privilege locks, seccomp, Landlock, fork/exec/thread inheritance, and FD/environment cleanup')
+            p = invoke(['/bin/sh', '-c', 'test "$$" -eq 1; test "$(id -u)" -eq 0; test "$(cat /proc/1/comm)" = sh'])
+            assert p.stdout == ''
+            p = invoke(['/bin/busybox', 'printf', '<%s>', 'hello world', '', '$(id); *', '--help'])
+            assert p.stdout == '<hello world><><$(id); *><--help>'
+            assert invoke(['/bin/cat'], stdin='input\n').stdout == 'input\n'
+            invoke(['/bin/sh', '-c', 'exit 42'], expected=42)
+            invoke(['/missing-command'], expected=127)
+            passed('namespaces, arguments, stdin, and exit statuses')
+            invoke(['/bin/sh', '-c', '''set -eu
+                test "$(ls /dev)" = "$(printf 'null\nrandom\nurandom\nzero')"
+                for d in null zero random urandom; do test -c /dev/$d; done
+                printf discarded > /dev/null
+                test "$(wc -c < /dev/null)" -eq 0
+                test "$(od -An -tx1 -N16 /dev/zero | tr -d ' \n')" = 00000000000000000000000000000000
+                test "$(head -c 32 /dev/random | wc -c)" -eq 32
+                test "$(head -c 32 /dev/urandom | wc -c)" -eq 32
+                printf changed > /etc/alpine-release
+                mkdir /run-only; touch /run-only/file; chmod 000 /run-only
+            '''], flags=['--writable', '/'])
+            invoke(['/bin/sh', '-c', 'test ! -e /run-only && ! grep -q changed /etc/alpine-release'])
+            assert snapshot(rootfs) == baseline
+            passed('minimal devices, disposable changes, and unchanged base')
+            p = invoke(['/bin/resource-probe', 'pids'])
+            assert 'pid_limit_reached=1' in p.stdout
+            assert 'pids.events: max 0' not in p.stderr
+            passed('bounded PID exhaustion is contained')
+            p = invoke(['/bin/resource-probe', 'memory'], expected=137)
+            events = next(line for line in p.stderr.splitlines() if line.startswith('memory.events:'))
+            memory_fields = dict(part.strip().split() for part in events[len('memory.events: '):].split(';'))
+            assert int(memory_fields['oom_kill']) > 0, p.stderr
+            passed('bounded memory exhaustion triggers cgroup OOM')
+            p = invoke(['/bin/resource-probe', 'cpu'], expected=124)
+            stats = next(line for line in p.stderr.splitlines() if line.startswith('cpu.stat:'))
+            fields = dict(part.strip().split() for part in stats[len('cpu.stat: '):].split(';'))
+            assert int(fields['nr_throttled']) > 0, stats
+            passed('CPU quota throttles; timeout kills the group')
+            # Missing controllers and kernel-rounded settings must fail closed.
+            not_enabled = parent / 'test-no-controllers'
+            not_enabled.mkdir()
+            try:
+                p = suite.execute([str(binary), '--rootfs', str(rootfs),
+                    '--cgroup-parent', str(not_enabled), '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
+                    capture_output=True, text=True, timeout=8)
+                assert p.returncode == 125 and 'MUST_NOT_EXECUTE' not in p.stdout
+                assert 'controller is not enabled' in p.stderr
+            finally:
+                not_enabled.rmdir()
+            p = suite.execute([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                '--memory', '1', '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
+                capture_output=True, text=True, timeout=8)
+            assert p.returncode == 125 and 'verification failed' in p.stderr, p.stderr
+            assert 'MUST_NOT_EXECUTE' not in p.stdout
+            assert not suite.groups()
+            assert not suite.storage()
+            passed('missing controllers and altered limit readback fail closed')
+            # A later setup failure must not execute a command or leak mounts/cgroups.
+            assert 'MUST_NOT_EXECUTE' not in invoke(['/bin/sh', '-c', 'echo MUST_NOT_EXECUTE'], flags=['--writable', '/missing-path'], expected=125).stdout
+            (rootfs / 'dev').rename(rootfs / 'dev-saved')
+            (rootfs / 'dev').symlink_to('dev-saved')
+            assert 'MUST_NOT_EXECUTE' not in invoke(['/bin/sh', '-c', 'echo MUST_NOT_EXECUTE'], expected=125).stdout
+            passed('unavailable setup features fail before workload execution')
+            (rootfs / 'dev').unlink()
+            (rootfs / 'dev-saved').rename(rootfs / 'dev')
+            for feature, message in [('landlock', 'enforce Landlock'), ('seccomp', 'install required seccomp')]:
+                p = suite.execute([str(failure_helper), feature, str(binary), '--rootfs', str(rootfs),
+                    '--cgroup-parent', str(parent), '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
+                    capture_output=True, text=True, timeout=8)
+                assert p.returncode == 125 and message in p.stderr, (feature, p.returncode, p.stderr)
+                assert 'MUST_NOT_EXECUTE' not in p.stdout
+                assert not suite.groups()
+                assert not suite.storage()
+            passed('unavailable Landlock or seccomp aborts startup without executing the workload')
+            p = suite.execute([str(failure_helper), 'network', str(binary), '--rootfs', str(rootfs),
+                '--cgroup-parent', str(parent), '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
+                capture_output=True, text=True, timeout=8)
+            assert p.returncode != 0 and 'unshare' in p.stderr, (p.returncode, p.stderr)
+            assert 'MUST_NOT_EXECUTE' not in p.stdout
+            assert not suite.groups()
+            assert not suite.storage()
+            passed('unavailable network namespace aborts startup without executing the workload')
+
+            invoke(['/bin/resource-probe', 'orphans'])
+            invoke(['/bin/resource-probe', 'tree'], expected=124)
+            passed('leftover detached descendants are removed on normal exit and timeout')
+
+            def begin_tree():
+                args = [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                        '--memory', '32MiB', '--pids', '16', '--timeout-ms', '10000',
+                        '--', '/bin/resource-probe', 'tree']
+                return suite.start(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            def ready(process):
+                readable, _, _ = select.select([process.stdout], [], [], 3)
+                assert readable and process.stdout.readline().strip() == 'tree-ready', 'payload never became ready'
+
+            for number in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
+                process = begin_tree()
+                ready(process)
+                process.send_signal(number)
+                stdout, stderr = process.communicate(timeout=5)
+                assert process.returncode == 128 + number, (number, process.returncode, stderr)
+                assert 'interrupted by signal' in stderr
+                assert not suite.groups() and not suite.storage()
+            passed('SIGINT, SIGTERM and SIGHUP kill detached descendants and clean all resources')
+
+            process = begin_tree()
+            deadline = time.monotonic() + 3
+            while not list(Path('/tmp').glob(f'wisp-{process.pid}-*')):
+                assert process.poll() is None and time.monotonic() < deadline, 'startup never created run storage'
+                time.sleep(0.0005)
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=5)
+            assert process.returncode == 143, (process.returncode, stderr)
+            assert not suite.groups() and not suite.storage()
+            passed('startup cancellation cleans partially prepared resources')
+
+            process = begin_tree()
+            ready(process)
+            process.kill()
+            stdout, stderr = process.communicate(timeout=5)
+            assert process.returncode == -signal.SIGKILL
+            # Check containment BEFORE external recovery: this must pass without
+            # the test runner sending a kill to the sandbox cgroup.
+            suite.wait_empty(suite.groups())
+            suite.recover()
+            assert not suite.groups() and not suite.storage()
+            passed('SIGKILL stops descendants; external guardian recovers backing files and cgroup')
+
+
+def main():
+    if sys.flags.optimize:
+        raise SystemExit('security checks require Python assertions; do not use -O or PYTHONOPTIMIZE')
+    if len(sys.argv) not in [4, 5]:
+        raise SystemExit('usage: verify_runtime.py BINARY ALPINE_ROOTFS CGROUP_PARENT [REPORT.json]')
+    binary, base, parent = (Path(arg).resolve() for arg in sys.argv[1:4])
+    def cancel(number, frame):
+        for interrupted in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
+            signal.signal(interrupted, signal.SIG_IGN)
+        raise KeyboardInterrupt(f'security runner interrupted by signal {number}')
+    for number in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
+        signal.signal(number, cancel)
+    report = {'schema': 1, 'kernel': platform.release(), 'architecture': platform.machine(),
+              'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+              'rootfs': str(base), 'cgroup_parent': str(parent), 'cases': CASES}
+    source = Path(__file__).resolve().parent.parent
+    files = [*source.glob('*.rs'), *source.joinpath('checks').glob('*.py'), *source.joinpath('checks').glob('*.c'), *source.joinpath('checks').glob('*.rs')]
+    report['source_sha256'] = {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest()
+                               for path in sorted(files)}
+    started = time.monotonic()
+    status = 0
+    try:
+        run_checks(binary, base, parent)
+        report['status'] = 'pass'
+    except BaseException:
+        report['status'] = 'fail'
+        report['error'] = traceback.format_exc()
+        print(report['error'], file=sys.stderr)
+        status = 1
+    finally:
+        report['seconds'] = round(time.monotonic() - started, 4)
+        if len(sys.argv) == 5:
+            Path(sys.argv[4]).write_text(json.dumps(report, indent=2) + '\n')
+    return status
+
+if __name__ == '__main__':
+    raise SystemExit(main())
