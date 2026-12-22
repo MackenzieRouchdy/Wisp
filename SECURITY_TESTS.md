@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 15 unit tests and 17 grouped kernel cases.
+A successful run currently reports 22 unit tests and 19 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -85,6 +85,8 @@ cargo test --bin wisp
 | Filesystem policy | Writes/truncate/remove/rename outside allowed paths denied, including symlink and traversal attempts; explicitly granted writable paths work |
 | Invocation | Arguments remain literal; stdin works; command and missing-executable statuses propagate |
 | Devices and overlay | Exactly four working devices; changes disappear; complete base fixture contents/modes remain unchanged |
+| Input staging and export | Repeatable `--input` stages host files/dirs without mutating host sources (read-only outside writable paths); repeatable `--export` copies artifacts on normal exit, non-zero exit, and timeout, skips overlay whiteouts, sanitizes permissions, preserves safe relative symlinks, and skips export on `SIGTERM` |
+| Adversarial export | Absolute symlinks, relative escapes, multi-hop symlink chains, ancestor symlinks, FIFOs, sparse-file bombs (`--max-export-bytes`), and entry floods (`--max-export-files`) abort with full rollback |
 | PID exhaustion | At most 64 fork attempts reach a configured 16-task limit and increment PID-limit events |
 | Memory exhaustion | Bounded 128 MiB allocation under a 32 MiB cap produces cgroup OOM events |
 | CPU and timeout | CPU statistics report throttling; wall-clock timeout kills the group |

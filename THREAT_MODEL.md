@@ -33,8 +33,13 @@ file descriptors are closed.
   rejected. ARM64 has runtime test coverage; x86-64 still needs validation.
 - Landlock handles filesystem operations through ABI 5. It does not make every
   metadata operation immutable. Rootfs files are readable; extra `--writable`
-  grants intentionally broaden write access. Overlay changes are discarded but
-  currently cannot be exported or diffed through the CLI.
+  grants intentionally broaden write access. Overlay changes are discarded
+  unless explicitly exported with `--export SANDBOX:HOST`. Export runs only
+  after the cgroup is confirmed empty (`populated 0`), walks `upper/` with
+  `O_NOFOLLOW` directory descriptors, skips overlay whiteouts, rejects special
+  files and escaping/looping symlink chains, sanitizes permissions, and enforces
+  `--max-export-bytes` and `--max-export-files`. Live host bind mounts are not
+  implemented.
 - Networking is deny-only. No DNS/hostname allowlist or proxy mode exists.
   Namespace isolation does not prohibit data flow through caller-supplied stdio.
 - Memory/swap/PID/CPU limits cover the child group, including setup. Disk storage,

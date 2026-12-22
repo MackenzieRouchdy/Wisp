@@ -1,3 +1,4 @@
+mod artifacts;
 mod cgroup;
 mod cli;
 mod child;
@@ -92,7 +93,15 @@ fn run(config: Config) -> Result<ExitStatus, String> {
         }
     }
 
+    let prepared_exports = artifacts::validate_exports(&config.exports, &config.inputs, &rootfs)?;
+
     let mut directory = RunDirectory::create()?;
+    artifacts::stage_inputs(
+        &config.inputs,
+        &directory.0.join("upper"),
+        &rootfs,
+        &config.writable,
+    )?;
     let group = cgroup::Cgroup::create(
         config.cgroup_parent.as_deref(),
         directory.0.file_name().unwrap().to_str().unwrap(),
@@ -116,7 +125,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
         ])
         .arg(env::current_exe().map_err(|e| format!("resolve wisp executable: {e}"))?)
         .arg("--sandbox-child")
-        .arg(rootfs)
+        .arg(&rootfs)
         .arg(&directory.0)
         .arg(network::namespace_id()?)
         .arg(config.writable.len().to_string())
@@ -138,9 +147,11 @@ fn run(config: Config) -> Result<ExitStatus, String> {
         .spawn()
         .map_err(|err| format!("cannot assign child to cgroup or start unshare: {err}"))?;
     directory.1 = false;
+    let mut interrupted = false;
     let result = (|| -> Result<ExitStatus, String> {
         loop {
             if let Some(signal) = signals.pending() {
+                interrupted = true;
                 group.kill()?;
                 child.wait().map_err(|e| format!("cannot reap interrupted child: {e}"))?;
                 eprintln!("wisp: interrupted by signal {signal}");
@@ -158,17 +169,32 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             thread::sleep(Duration::from_millis(5));
         }
     })();
-    // Kill remaining descendants and verify the cgroup is empty before backing
-    // files are removed, including when waiting encounters an error.
+    // Kill remaining descendants and verify the cgroup is empty before reading
+    // exported artifacts or removing backing files.
     group.stop()?;
     directory.1 = true;
     let stats = if config.stats { Some(group.stats()) } else { None };
     group.cleanup()?;
     let _ = child.wait();
+    let export_result = if !config.check && !interrupted && !prepared_exports.is_empty() {
+        match &result {
+            Ok(status) => artifacts::export_all(
+                &prepared_exports,
+                &directory.0.join("upper"),
+                &rootfs,
+                &config.export_limits,
+                !status.success(),
+            ),
+            Err(_) => Ok(()),
+        }
+    } else {
+        Ok(())
+    };
     directory.cleanup()?;
     if let Some(stats) = stats {
         eprintln!("{}", stats?);
     }
+    export_result?;
     let status = result?;
     if config.check && status.success() {
         eprintln!("wisp: preflight checks passed");

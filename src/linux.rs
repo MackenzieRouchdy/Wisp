@@ -1,7 +1,8 @@
-//! Linux UAPI used by the single-threaded setup child. No code here runs in a
-//! post-fork callback: the child is a freshly exec'd copy of this executable.
-use std::{ffi::{c_char, c_int, c_long, c_ulong, c_void, CString, OsStr}, io,
-    os::unix::ffi::OsStrExt, path::Path};
+//! Linux UAPI used by the parent and single-threaded setup child. No code here
+//! runs in a post-fork callback: the child is a freshly exec'd copy of this executable.
+use std::{ffi::{c_char, c_int, c_long, c_ulong, c_void, CString, OsStr, OsString}, io,
+    os::{fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd}, unix::ffi::{OsStrExt, OsStringExt}},
+    path::Path};
 
 #[cfg(not(all(target_os = "linux", target_endian = "little", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 compile_error!("supported targets are little-endian Linux aarch64 and x86_64");
@@ -61,6 +62,22 @@ pub const COMMON_DENIED: &[u32] = &[
     440, 442, 443, 447, 467, // process_madvise, mount_setattr, quotactl_fd, memfd_secret, open_tree_attr
 ];
 
+pub const AT_FDCWD: c_int = -100;
+pub const O_RDONLY: c_int = 0;
+pub const O_WRONLY: c_int = 1;
+pub const O_CREAT: c_int = 0o100;
+pub const O_EXCL: c_int = 0o200;
+pub const O_CLOEXEC: c_int = 0o2000000;
+pub const O_PATH: c_int = 0o10000000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: c_int = 0o40000;
+#[cfg(target_arch = "x86_64")]
+pub const O_DIRECTORY: c_int = 0o200000;
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: c_int = 0o100000;
+#[cfg(target_arch = "x86_64")]
+pub const O_NOFOLLOW: c_int = 0o400000;
+
 unsafe extern "C" {
     pub fn syscall(number: c_long, ...) -> c_long;
     pub fn prctl(option: c_int, ...) -> c_int;
@@ -70,6 +87,13 @@ unsafe extern "C" {
     fn umount2(target: *const c_char, flags: c_int) -> c_int;
     pub fn capset(header: *const CapHeader, data: *const CapData) -> c_int;
     pub fn capget(header: *mut CapHeader, data: *mut CapData) -> c_int;
+    fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
+    fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: u32) -> c_int;
+    fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int;
+    fn readlinkat(dirfd: c_int, pathname: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
+    fn fchmod(fd: c_int, mode: u32) -> c_int;
+    fn chmod(pathname: *const c_char, mode: u32) -> c_int;
+    fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
 }
 
 #[repr(C)]
@@ -127,4 +151,92 @@ pub fn make_bind_readonly(target: &Path) -> Result<(), String> {
 pub fn prctl_checked(option: c_int, argument: c_ulong, operation: &str) -> Result<i32, String> {
     checked(unsafe { prctl(option, argument, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) } as c_long,
         operation).map(|n| n as i32)
+}
+
+pub fn openat_fd(dir: Option<BorrowedFd<'_>>, name: &OsStr, flags: c_int, mode: u32) -> io::Result<OwnedFd> {
+    let dirfd = dir.map_or(AT_FDCWD, |fd| fd.as_raw_fd());
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let fd = unsafe { openat(dirfd, name_c.as_ptr(), flags | O_CLOEXEC, mode) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+pub fn mkdirat_fd(dir: BorrowedFd<'_>, name: &OsStr, mode: u32) -> io::Result<()> {
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    if unsafe { mkdirat(dir.as_raw_fd(), name_c.as_ptr(), mode) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn symlinkat_fd(target: &OsStr, dir: BorrowedFd<'_>, link_name: &OsStr) -> io::Result<()> {
+    let target_c = CString::new(target.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "symlink target contains a NUL byte"))?;
+    let name_c = CString::new(link_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    if unsafe { symlinkat(target_c.as_ptr(), dir.as_raw_fd(), name_c.as_ptr()) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn readlinkat_os(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<OsString> {
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let mut size = 256_usize;
+    loop {
+        let mut buf = vec![0_u8; size];
+        let n = unsafe { readlinkat(dir.as_raw_fd(), name_c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(OsString::from_vec(buf));
+        }
+        if size >= 65536 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "symlink target too long"));
+        }
+        size *= 2;
+    }
+}
+
+pub fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+    if unsafe { fchmod(fd.as_raw_fd(), mode) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn chmod_proc_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+    let path = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+    if unsafe { chmod(path.as_ptr(), mode) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn fhas_xattr(fd: BorrowedFd<'_>, name: &str) -> io::Result<bool> {
+    let name_c = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "xattr name contains a NUL byte"))?;
+    let res = unsafe { fgetxattr(fd.as_raw_fd(), name_c.as_ptr(), std::ptr::null_mut(), 0) };
+    if res >= 0 {
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(61) | Some(95) => Ok(false), // ENODATA, EOPNOTSUPP/ENOTSUP
+            _ => Err(err),
+        }
+    }
 }

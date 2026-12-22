@@ -1,4 +1,9 @@
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 pub const USAGE: &str = "Usage: wisp --rootfs <directory> [options] -- <command> [arguments...]\n\
        wisp --rootfs <directory> [options] --check\n\
@@ -11,6 +16,10 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --cpu-percent PERCENT    CPU quota; 100 = one CPU (default: 100)\n\
   --timeout-ms MS          Wall-clock limit including setup (default: 30000)\n\
   --writable PATH          Add a writable directory (repeatable; default: /tmp, /workspace)\n\
+  --input HOST:SANDBOX     Stage a host file/directory into the sandbox overlay (repeatable)\n\
+  --export SANDBOX:HOST    Export a sandbox file/directory after exit or timeout (repeatable)\n\
+  --max-export-bytes BYTES Maximum total bytes copied by --export (default: 256MiB)\n\
+  --max-export-files COUNT Maximum total entries copied by --export (default: 4096)\n\
   --net deny              Isolate networking (default: deny; only supported mode)\n\
   --stats                  Print cgroup usage/events to stderr after exit\n\
   --check                  Exercise limits, filesystem, hardening, and network isolation\n\
@@ -38,6 +47,24 @@ impl Default for Limits {
     }
 }
 
+#[derive(Debug, PartialEq, Clone)]
+pub struct Transfer {
+    pub host: PathBuf,
+    pub sandbox: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct ExportLimits {
+    pub max_bytes: u64,
+    pub max_files: u64,
+}
+
+impl Default for ExportLimits {
+    fn default() -> Self {
+        Self { max_bytes: 256 * 1024 * 1024, max_files: 4096 }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Config {
     pub rootfs: PathBuf,
@@ -47,6 +74,9 @@ pub struct Config {
     pub check: bool,
     pub stats: bool,
     pub writable: Vec<PathBuf>,
+    pub inputs: Vec<Transfer>,
+    pub exports: Vec<Transfer>,
+    pub export_limits: ExportLimits,
 }
 
 fn number(value: &OsString, flag: &str, allow_zero: bool) -> Result<u64, String> {
@@ -65,6 +95,58 @@ fn bytes(value: &OsString, flag: &str, allow_zero: bool) -> Result<u64, String> 
         .ok_or_else(|| format!("{flag} is too large"))
 }
 
+fn split_pair(value: &OsString, flag: &str, syntax: &str) -> Result<(PathBuf, PathBuf), String> {
+    let raw = value.as_bytes();
+    if raw.contains(&0) {
+        return Err(format!("{flag} path contains a NUL byte"));
+    }
+    let mut parts = raw.split(|&b| b == b':');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next().ok_or_else(|| format!("{flag} requires {syntax}"))?;
+    if parts.next().is_some() {
+        return Err(format!("{flag} requires {syntax} (paths cannot contain ':')"));
+    }
+    if first.is_empty() || second.is_empty() {
+        return Err(format!("{flag} requires non-empty {syntax}"));
+    }
+    Ok((
+        PathBuf::from(OsString::from_vec(first.to_vec())),
+        PathBuf::from(OsString::from_vec(second.to_vec())),
+    ))
+}
+
+fn normalize_sandbox_path(path: &Path, flag: &str) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("{flag} sandbox path must be absolute"));
+    }
+    let mut normalized = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                return Err(format!("{flag} sandbox path must not contain .."));
+            }
+            Component::Prefix(_) => return Err(format!("invalid {flag} sandbox path")),
+        }
+    }
+    if normalized == Path::new("/") {
+        return Err(format!("{flag} sandbox path cannot be /"));
+    }
+    if normalized == Path::new("/proc")
+        || normalized.starts_with("/proc")
+        || normalized == Path::new("/dev")
+        || normalized.starts_with("/dev")
+    {
+        return Err(format!("{flag} sandbox path cannot target /proc or /dev"));
+    }
+    Ok(normalized)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|arg| arg == "--help" || arg == "-h") {
@@ -74,20 +156,26 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Con
     let mut rootfs = None;
     let mut cgroup_parent = None;
     let mut limits = Limits::default();
+    let mut export_limits = ExportLimits::default();
     let mut check = false;
     let mut stats = false;
     let mut command = Vec::new();
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/workspace")];
+    let mut inputs: Vec<Transfer> = Vec::new();
+    let mut exports: Vec<Transfer> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
         if flag == "--" { command.extend(args); break; }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
-        if flag != "--writable" && !seen.insert(flag.to_owned()) { return Err(format!("duplicate option {flag}")); }
+        if !matches!(flag, "--writable" | "--input" | "--export") && !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate option {flag}"));
+        }
         match flag {
             "--check" => check = true,
             "--stats" => stats = true,
             "--rootfs" | "--cgroup-parent" | "--memory" | "--swap" | "--pids" |
-            "--cpu-percent" | "--timeout-ms" | "--writable" | "--net" => {
+            "--cpu-percent" | "--timeout-ms" | "--writable" | "--input" | "--export" |
+            "--max-export-bytes" | "--max-export-files" | "--net" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
                 if value.is_empty() || value == "--" { return Err(format!("missing value for {flag}")); }
                 match flag {
@@ -98,11 +186,29 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Con
                     }
                     "--writable" => {
                         let path = PathBuf::from(value);
-                        if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
                             return Err("--writable must be an absolute sandbox path without ..".into());
                         }
                         writable.push(path);
                     }
+                    "--input" => {
+                        let (host, raw_sandbox) = split_pair(&value, flag, "HOST:SANDBOX")?;
+                        let sandbox = normalize_sandbox_path(&raw_sandbox, flag)?;
+                        if inputs.iter().any(|existing| paths_overlap(&existing.sandbox, &sandbox)) {
+                            return Err(format!(
+                                "--input sandbox path {} overlaps another --input target",
+                                sandbox.display()
+                            ));
+                        }
+                        inputs.push(Transfer { host, sandbox });
+                    }
+                    "--export" => {
+                        let (raw_sandbox, host) = split_pair(&value, flag, "SANDBOX:HOST")?;
+                        let sandbox = normalize_sandbox_path(&raw_sandbox, flag)?;
+                        exports.push(Transfer { host, sandbox });
+                    }
+                    "--max-export-bytes" => export_limits.max_bytes = bytes(&value, flag, false)?,
+                    "--max-export-files" => export_limits.max_files = number(&value, flag, false)?,
                     "--rootfs" => rootfs = Some(PathBuf::from(value)),
                     "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
                     "--memory" => limits.memory = bytes(&value, flag, false)?,
@@ -128,7 +234,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Con
     if !check && command.first().is_none_or(|arg| arg.is_empty()) {
         return Err("missing command after --".into());
     }
-    Ok(Some(Config { rootfs, command, cgroup_parent, limits, check, stats, writable }))
+    Ok(Some(Config {
+        rootfs,
+        command,
+        cgroup_parent,
+        limits,
+        check,
+        stats,
+        writable,
+        inputs,
+        exports,
+        export_limits,
+    }))
 }
 
 #[cfg(test)]
@@ -174,6 +291,54 @@ mod tests {
             assert!(parse(&["--rootfs", "/base", "--net", mode, "--check"]).is_err());
         }
         assert!(parse(&["--rootfs", "/base", "--net", "deny", "--net", "deny", "--check"]).is_err());
+    }
+    #[test]
+    fn parses_repeatable_inputs_exports_and_export_limits() {
+        let config = parse(&[
+            "--rootfs", "/base",
+            "--input", "/host/a.txt:/workspace/a.txt",
+            "--input", "/host/dir:/inputs/./dir/",
+            "--export", "/workspace/out:/host/out",
+            "--export", "/tmp/log.txt:/host/log.txt",
+            "--max-export-bytes", "8MiB",
+            "--max-export-files", "250",
+            "--check",
+        ]).unwrap().unwrap();
+        assert_eq!(config.inputs, vec![
+            Transfer { host: "/host/a.txt".into(), sandbox: "/workspace/a.txt".into() },
+            Transfer { host: "/host/dir".into(), sandbox: "/inputs/dir".into() },
+        ]);
+        assert_eq!(config.exports, vec![
+            Transfer { host: "/host/out".into(), sandbox: "/workspace/out".into() },
+            Transfer { host: "/host/log.txt".into(), sandbox: "/tmp/log.txt".into() },
+        ]);
+        assert_eq!(config.export_limits, ExportLimits { max_bytes: 8 * 1024 * 1024, max_files: 250 });
+    }
+    #[test]
+    fn rejects_invalid_inputs_exports_and_limits() {
+        for args in [
+            vec!["--rootfs", "/base", "--input", "/only-one-part", "--check"],
+            vec!["--rootfs", "/base", "--input", ":/workspace/a", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:b:/workspace/a", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:relative", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:/", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:/proc/1", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:/dev/null", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:/workspace/../etc/passwd", "--check"],
+            vec!["--rootfs", "/base", "--input", "/host/a:/workspace/x", "--input", "/host/b:/workspace/x/y", "--check"],
+            vec!["--rootfs", "/base", "--export", "/only-one-part", "--check"],
+            vec!["--rootfs", "/base", "--export", "relative:/host/out", "--check"],
+            vec!["--rootfs", "/base", "--export", "/:/host/out", "--check"],
+            vec!["--rootfs", "/base", "--export", "/proc:/host/out", "--check"],
+            vec!["--rootfs", "/base", "--export", "/dev/null:/host/out", "--check"],
+            vec!["--rootfs", "/base", "--export", "/workspace/../etc:/host/out", "--check"],
+            vec!["--rootfs", "/base", "--max-export-bytes", "0", "--check"],
+            vec!["--rootfs", "/base", "--max-export-files", "0", "--check"],
+            vec!["--rootfs", "/base", "--max-export-bytes", "1MiB", "--max-export-bytes", "2MiB", "--check"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
     }
 
 }

@@ -20,6 +20,10 @@ cargo run -- --rootfs /path/to/alpine \
 | `--timeout-ms` | `30000` | Elapsed time, including setup; expiry kills the whole cgroup |
 | `--cgroup-parent` | Current cgroup | Delegated directory where a per-run child cgroup is created |
 | `--writable` | `/tmp`, `/workspace` | Grant additional writable sandbox directories (repeatable) |
+| `--input` | None | Stage a host file or directory into the overlay (`HOST:SANDBOX`, repeatable) |
+| `--export` | None | Copy sandbox overlay artifacts out after exit or timeout (`SANDBOX:HOST`, repeatable) |
+| `--max-export-bytes` | `256MiB` | Total regular-file bytes allowed across all `--export` destinations |
+| `--max-export-files` | `4096` | Total entries (files, directories, symlinks) allowed across all `--export` destinations |
 | `--net` | `deny` | Require a fresh disconnected network namespace; only deny is supported |
 | `--stats` | Off | Print memory peak, memory/PID events, and CPU counters to stderr |
 

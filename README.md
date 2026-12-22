@@ -11,7 +11,8 @@ There are no published performance comparisons yet.
 ## What works
 
 - Rootless user, PID, mount, IPC, UTS, and network namespaces.
-- A read-only base rootfs plus a fresh overlay for each run; changes are discarded.
+- A read-only base rootfs plus a fresh overlay for each run; optional repeatable
+  `--input` staging and bounded post-exit `--export` artifact extraction.
 - Private `/proc` and four selected devices: null, zero, random, and urandom.
 - Configurable cgroup v2 memory/swap, CPU, and task limits, plus a wall-clock timeout.
 - Capability removal, locked privilege restoration, `no_new_privs`, seccomp BPF,
@@ -33,7 +34,7 @@ sequenceDiagram
     participant Child as Sandbox (Child Process)
 
     activate Parent
-    Parent->>Parent: Prepare temporary overlay directories
+    Parent->>Parent: Prepare temporary overlay directories<br/>and stage optional --input files
     Parent->>Parent: Create cgroup v2 (CPU/RAM/PIDs)
     Parent->>Child: Spawn setup helper
     activate Child
@@ -51,6 +52,7 @@ sequenceDiagram
     Child-->>Parent: Exit status or termination
     deactivate Child
     Parent->>Parent: Kill remaining tasks<br/>and confirm cgroup empty
+    Parent->>Parent: Export optional --export artifacts<br/>from overlay upper/ (bounded, O_NOFOLLOW)
     Parent->>Parent: Read optional stats<br/>and remove cgroup and storage
     deactivate Parent
 ```
@@ -99,10 +101,22 @@ Within that delegated environment:
 wisp --rootfs /path/to/alpine \
   --cgroup-parent /sys/fs/cgroup/path/to/delegated-group \
   --memory 256MiB --swap 0 --pids 64 --cpu-percent 50 --timeout-ms 5000 \
-  --net deny --stats -- /bin/sh -c 'echo hello > /workspace/result.txt'
+  --input /path/to/host/data:/inputs/data \
+  --export /workspace:/path/to/host/out \
+  --net deny --stats -- /bin/sh -c 'cat /inputs/data > /workspace/result.txt'
 ```
 
-The result exists only for that run; artifact export is not implemented yet.
+`--input HOST:SANDBOX` copies host files or directories into the run's fresh
+overlay before startup (without mutating the host source or base rootfs); inputs
+placed outside writable paths are automatically read-only under Landlock.
+`--export SANDBOX:HOST` copies files or directories created or modified in the
+overlay out to a fresh or empty host destination after the sandbox cgroup is
+confirmed empty (including on non-zero exit and timeout, skipped on catchable
+signal interruption). Exports enforce `--max-export-bytes` (default `256MiB`)
+and `--max-export-files` (default `4096`), strip dangerous permission bits,
+skip overlay whiteouts, reject special files, and preserve only relative
+symlinks whose full resolution stays inside the exported tree.
+
 Writes are allowed under `/tmp` and `/workspace`. Use repeatable
 `--writable /sandbox/path` arguments to grant additional existing directories.
 These grants refer to paths inside the sandbox, not host bind mounts.
@@ -113,9 +127,10 @@ the only network mode.
 
 ## Status and limits
 
-The current suite passes **15 unit tests and 17 grouped real-kernel cases** on
+The current suite passes **22 unit tests and 19 grouped real-kernel cases** on
 ARM64 Linux. It covers resource exhaustion, selected forbidden syscalls, path
-restrictions, host file/proc visibility, networking, interruption, and cleanup.
+restrictions, host file/proc visibility, input staging, bounded artifact export
+and symlink-escape rejection, networking, interruption, and cleanup.
 Full coverage is documented rather than implied by the case count.
 
 Wisp does not protect against Linux kernel vulnerabilities. It has not received
@@ -125,7 +140,7 @@ all kernel resource pressure, and the supervisor's own resources are not fully
 bounded. The base rootfs and caller configuration are trusted. Do not deploy it
 as a boundary for hostile multi-tenant workloads based on these tests alone.
 
-OCI image import/configuration, workspace mounts, artifact export, network
+OCI image import/configuration, live workspace bind mounts, network
 allowlists, broad compatibility testing, and persistent crash recovery remain
 future work. The initial latency benchmark runner is available; broader runtime
 comparisons, memory/throughput measurements, and published performance results

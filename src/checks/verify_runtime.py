@@ -66,10 +66,10 @@ def run_checks(binary, base, parent):
         baseline = snapshot(rootfs)
         with Suite(parent) as suite:
 
-            def invoke(command=(), *, flags=(), expected=0, stdin=None, pass_fds=()):
+            def invoke(command=(), *, flags=(), expected=0, stdin=None, pass_fds=(), timeout_ms=2000):
                 args = [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
                         '--memory', '32MiB', '--pids', '16', '--cpu-percent', '25',
-                        '--timeout-ms', '2000', '--stats', *flags]
+                        '--timeout-ms', str(timeout_ms), '--stats', *flags]
                 if command:
                     args += ['--', *command]
                 p = suite.execute(args, input=stdin, text=True, capture_output=True, timeout=8, pass_fds=pass_fds)
@@ -139,6 +139,97 @@ def run_checks(binary, base, parent):
             invoke(['/bin/sh', '-c', 'test ! -e /run-only && ! grep -q changed /etc/alpine-release'])
             assert snapshot(rootfs) == baseline
             passed('minimal devices, disposable changes, and unchanged base')
+
+            # Input staging and repeatable artifact export (normal, non-zero, timeout, whiteouts).
+            io_dir = Path(temporary) / 'artifacts-test'
+            io_dir.mkdir()
+            in_dir = io_dir / 'host-input-dir'
+            (in_dir / 'nested').mkdir(parents=True)
+            (in_dir / 'nested/data.txt').write_text('seed-data')
+            (in_dir / 'nested/link.txt').symlink_to('../nested/data.txt')
+            in_file = io_dir / 'readonly-input.txt'
+            in_file.write_text('readonly-seed')
+            out_ws = io_dir / 'out-ws'
+            out_tmp = io_dir / 'out-summary.txt'
+            invoke(flags=['--input', f'{in_dir}:/workspace/in', '--input', f'{in_file}:/inputs/ro.txt',
+                          '--export', f'/workspace/out:{out_ws}', '--export', f'/tmp/summary.txt:{out_tmp}', '--check'])
+            assert not out_ws.exists() and not out_tmp.exists()
+            invoke(['/bin/sh', '-c', '''set -eu
+                test "$(cat /inputs/ro.txt)" = readonly-seed
+                ! sh -c 'echo nope >> /inputs/ro.txt' 2>/dev/null
+                test "$(cat /workspace/in/nested/data.txt)" = seed-data
+                test "$(cat /workspace/in/nested/link.txt)" = seed-data
+                printf modified > /workspace/in/nested/data.txt
+                mkdir -p /workspace/out/sub /workspace/out/locked
+                printf "result-body" > /workspace/out/sub/result.txt
+                chmod 4777 /workspace/out/sub/result.txt
+                ln -s sub/result.txt /workspace/out/latest.txt
+                printf "locked-body" > /workspace/out/locked/file.txt
+                chmod 000 /workspace/out/locked/file.txt /workspace/out/locked
+                rm -f /etc/resolv.conf
+                printf "done" > /tmp/summary.txt
+            '''], flags=['--writable', '/etc',
+                         '--input', f'{in_dir}:/workspace/in',
+                         '--input', f'{in_file}:/inputs/ro.txt',
+                         '--export', f'/workspace/out:{out_ws}',
+                         '--export', f'/tmp/summary.txt:{out_tmp}',
+                         '--export', f'/etc:{io_dir / "out-etc"}'])
+            assert (in_dir / 'nested/data.txt').read_text() == 'seed-data'
+            assert (out_ws / 'sub/result.txt').read_text() == 'result-body'
+            assert ((out_ws / 'sub/result.txt').lstat().st_mode & 0o7777) == 0o0755
+            assert os.readlink(out_ws / 'latest.txt') == 'sub/result.txt'
+            assert (out_ws / 'locked/file.txt').read_text() == 'locked-body'
+            assert out_tmp.read_text() == 'done'
+            assert not (io_dir / 'out-etc/resolv.conf').exists(), 'overlay whiteout leaked into export'
+            # Non-zero exit and timeout still export partial artifacts and skip uncreated ones.
+            fail_out = io_dir / 'fail-out'
+            fail_missing = io_dir / 'fail-missing.txt'
+            invoke(['/bin/sh', '-c', 'printf partial > /workspace/partial.log; exit 7'],
+                   flags=['--export', f'/workspace:{fail_out}', '--export', f'/workspace/never.txt:{fail_missing}'],
+                   expected=7)
+            assert (fail_out / 'partial.log').read_text() == 'partial'
+            assert not fail_missing.exists()
+            timeout_out = io_dir / 'timeout-out'
+            invoke(['/bin/sh', '-c', 'printf before-timeout > /workspace/trace.txt; sleep 5'],
+                   flags=['--export', f'/workspace:{timeout_out}'],
+                   expected=124, timeout_ms=300)
+            assert (timeout_out / 'trace.txt').read_text() == 'before-timeout'
+            # Signal interruption skips export and leaves no partial destination.
+            sig_out = io_dir / 'sigterm-out'
+            proc = suite.start([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                                '--memory', '32MiB', '--pids', '16', '--timeout-ms', '10000',
+                                '--export', f'/workspace:{sig_out}', '--',
+                                '/bin/sh', '-c', 'printf interrupted > /workspace/nope.txt; echo ready; sleep 10'],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            readable, _, _ = select.select([proc.stdout], [], [], 3)
+            assert readable and proc.stdout.readline().strip() == 'ready'
+            proc.send_signal(signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=5)
+            assert proc.returncode == 143, (proc.returncode, stderr)
+            assert not sig_out.exists()
+            assert not suite.groups() and not suite.storage()
+            assert snapshot(rootfs) == baseline
+            passed('input staging and repeatable artifact export across exit, failure, timeout, and whiteouts')
+
+            # Adversarial export checks: symlink escapes, chains, ancestor links, FIFOs, sparse bombs.
+            for name, cmd, extra_flags in [
+                ('abs-link', f'ln -s "{host_marker}" /workspace/leak.txt', []),
+                ('rel-link', 'mkdir -p /workspace/a && ln -s ../../etc/passwd /workspace/a/escape', []),
+                ('chain-link', 'mkdir -p /workspace/a && ln -s .. /workspace/a/sub && ln -s sub/.. /workspace/a/escape', []),
+                ('fifo', 'mkfifo /workspace/pipe', []),
+                ('sparse-bomb', 'truncate -s 4M /workspace/bomb', ['--max-export-bytes', '64KiB']),
+                ('entry-flood', 'mkdir -p /workspace/d && touch /workspace/d/1 /workspace/d/2 /workspace/d/3', ['--max-export-files', '3']),
+            ]:
+                bad_dest = io_dir / f'bad-{name}'
+                p = invoke(['/bin/sh', '-c', cmd],
+                           flags=[*extra_flags, '--export', f'/workspace:{bad_dest}'], expected=125)
+                assert not bad_dest.exists(), (name, p.stderr)
+            anc_dest = io_dir / 'bad-ancestor.txt'
+            invoke(['/bin/sh', '-c', f'ln -s "{host_marker.parent}" /workspace/sub'],
+                   flags=['--export', f'/workspace/sub/{host_marker.name}:{anc_dest}'], expected=125)
+            assert not anc_dest.exists()
+            assert host_marker.read_text() == 'host sentinel: must not be visible in the sandbox'
+            passed('export rejects symlink traversal, symlink chains, special files, and size/entry floods')
             p = invoke(['/bin/resource-probe', 'pids'])
             assert 'pid_limit_reached=1' in p.stdout
             assert 'pids.events: max 0' not in p.stderr
