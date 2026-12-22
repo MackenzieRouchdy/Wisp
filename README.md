@@ -25,23 +25,34 @@ There are no published performance comparisons yet.
 
 ## Architecture
 
-```text
-Host (Parent Process)                              Sandbox (Child Process)
-─────────────────────                              ───────────────────────
-1. Prepare temporary overlay directories
-2. Create cgroup v2 (CPU/RAM/PIDs)
-3. Spawn setup helper                ───────────►  4. Helper joins cgroup before setup
-                                                   5. unshare: create namespaces + UID/GID maps
-                                                   6. Fork sandbox setup child as PID 1
-                                                   7. Mount overlayfs, private /proc, minimal /dev
-                                                   8. pivot_root; detach old host root
-                                                   9. Close extra inherited file descriptors
-                                                  10. Set no_new_privs; drop capabilities
-                                                  11. Apply Landlock and seccomp restrictions
-                                                  12. exec the command (same child process)
-13. Wait for exit; enforce timeout   ◄───────────  (Runs isolated until exit or termination)
-14. Kill remaining tasks; confirm cgroup empty
-15. Read optional stats; remove cgroup + storage
+```mermaid
+%%{init: {"theme": "neutral", "themeVariables": {"fontFamily": "monospace"}, "sequence": {"mirrorActors": false}}}%%
+sequenceDiagram
+    autonumber
+    participant Parent as Host (Parent Process)
+    participant Child as Sandbox (Child Process)
+
+    activate Parent
+    Parent->>Parent: Prepare temporary overlay directories
+    Parent->>Parent: Create cgroup v2 (CPU/RAM/PIDs)
+    Parent->>Child: Spawn setup helper
+    activate Child
+    Child->>Child: Helper joins cgroup before setup
+    Child->>Child: unshare: create namespaces<br/>and UID/GID maps
+    Child->>Child: Fork sandbox setup child as PID 1
+    Child->>Child: Mount overlayfs, private /proc<br/>and minimal /dev
+    Child->>Child: pivot_root and detach old host root
+    Child->>Child: Close extra inherited file descriptors
+    Child->>Child: Set no_new_privs and drop capabilities
+    Child->>Child: Apply Landlock and seccomp restrictions
+    Child->>Child: exec the command (same child process)
+    Note over Parent: Wait for exit and enforce timeout
+    Note over Child: Runs isolated until exit or termination
+    Child-->>Parent: Exit status or termination
+    deactivate Child
+    Parent->>Parent: Kill remaining tasks<br/>and confirm cgroup empty
+    Parent->>Parent: Read optional stats<br/>and remove cgroup and storage
+    deactivate Parent
 ```
 
 The helper joins the cgroup before executing `unshare`, so resource limits
