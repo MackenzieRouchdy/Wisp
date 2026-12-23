@@ -11,7 +11,7 @@ use crate::{
     eval::{self, EvalResult},
     linux as sys, network,
     proxy::ProxyServer,
-    report, signals, state,
+    report, rootfs_export, signals, state,
 };
 use std::{
     collections::BTreeMap,
@@ -578,6 +578,7 @@ struct SessionHost {
     inputs_dir: Option<PathBuf>,
     prepared_exports: Vec<artifacts::PreparedExport>,
     prepared_report: Option<report::PreparedReport>,
+    rootfs_dest: Option<PathBuf>,
     group: cgroup::Cgroup,
     helper_pid: i32,
     pidfd: OwnedFd,
@@ -624,6 +625,19 @@ impl SessionHost {
             .as_deref()
             .map(|p| report::validate_path(p, &rootfs, &config.inputs, &prepared_exports))
             .transpose()?;
+        let rootfs_dest = config
+            .export_rootfs
+            .as_deref()
+            .map(|dest| {
+                rootfs_export::validate_destination(
+                    dest,
+                    &rootfs,
+                    &config.inputs,
+                    &prepared_exports,
+                    config.report.as_deref(),
+                )
+            })
+            .transpose()?;
 
         let cgroup_parent = cgroup::resolve_parent(config.cgroup_parent.as_deref())?;
         let run_id = generate_run_id()?;
@@ -662,6 +676,7 @@ impl SessionHost {
         let membership = group.membership_file()?;
 
         let need_upper = !prepared_exports.is_empty()
+            || rootfs_dest.is_some()
             || config
                 .eval
                 .as_ref()
@@ -842,6 +857,7 @@ impl SessionHost {
             inputs_dir,
             prepared_exports,
             prepared_report,
+            rootfs_dest,
             group,
             helper_pid,
             pidfd,
@@ -1354,8 +1370,9 @@ impl SessionHost {
 
         let mut export_stats = artifacts::ExportStats::default();
         let mut export_err: Option<String> = None;
+        let mut rootfs_export_stats: Option<rootfs_export::RootfsExportStats> = None;
         if !self.prepared_exports.is_empty() && interrupted_sig.is_none() {
-            if let Some(fd) = self.upper_fd.take() {
+            if let Some(fd) = self.upper_fd.as_ref() {
                 match artifacts::export_all(
                     &self.prepared_exports,
                     fd.as_fd(),
@@ -1368,9 +1385,36 @@ impl SessionHost {
                     Err(err) => export_err = Some(err),
                 }
             }
-        } else {
-            drop(self.upper_fd.take());
         }
+        // As in one-shot runs, only a session that ended normally produces a
+        // derived rootfs: not after a signal, a session timeout or a dead PID 1.
+        if let Some(dest) = self.rootfs_dest.as_deref() {
+            if export_err.is_none()
+                && interrupted_sig.is_none()
+                && status_override.is_none()
+                && !self.sandbox_dead
+            {
+                match self.upper_fd.as_ref() {
+                    Some(fd) => match rootfs_export::build(
+                        dest,
+                        &self.rootfs,
+                        self.inputs_dir.as_deref(),
+                        Some(fd.as_fd()),
+                        &self.config.rootfs_limits,
+                    ) {
+                        Ok(stats) => rootfs_export_stats = Some(stats),
+                        Err(err) => export_err = Some(err),
+                    },
+                    None => {
+                        export_err =
+                            Some("overlay upper directory unavailable for --export-rootfs".into())
+                    }
+                }
+            } else if export_err.is_none() {
+                eprintln!("wisp: --export-rootfs skipped: the session did not end normally");
+            }
+        }
+        drop(self.upper_fd.take());
 
         let dir_cleanup = state::restore_and_remove_run_dir(&self.run_dir_path);
         self.run_dir.1 = false;
@@ -1409,6 +1453,7 @@ impl SessionHost {
             error: first_err.as_deref(),
             cgroup: stats.as_ref(),
             exports: export_stats,
+            rootfs_export: rootfs_export_stats.as_ref(),
             network_mode: self.config.network.mode_name(),
             network: network_stats,
             commands: Some(&self.audit_log),

@@ -155,6 +155,7 @@ pub struct RunReport<'a> {
     pub error: Option<&'a str>,
     pub cgroup: Option<&'a CgroupStats>,
     pub exports: ExportStats,
+    pub rootfs_export: Option<&'a crate::rootfs_export::RootfsExportStats>,
     pub network_mode: &'a str,
     pub network: NetworkStats,
     pub commands: Option<&'a [CommandAudit]>,
@@ -258,6 +259,10 @@ impl RunReport<'_> {
             self.network.bytes_sent,
             self.network.bytes_received
         );
+        if let Some(rootfs) = self.rootfs_export {
+            out.push_str(",\"rootfs_export\":");
+            rootfs.push_json(&mut out);
+        }
         if let Some(cmds) = self.commands {
             out.push_str(",\"commands\":[");
             for (i, c) in cmds.iter().enumerate() {
@@ -311,6 +316,7 @@ mod tests {
             error: Some("quote \" and \\ and \nline\x01"),
             cgroup: Some(&cg),
             exports: ExportStats { entries: 2, bytes: 512 },
+            rootfs_export: None,
             network_mode: "proxy",
             network: NetworkStats {
                 connections_allowed: 3,

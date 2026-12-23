@@ -91,6 +91,7 @@ cargo test --bin wisp
 | Devices and overlay | Exactly four working devices; changes disappear; complete base fixture contents/modes remain unchanged |
 | Input staging and export | Repeatable `--input` stages host files/dirs without mutating host sources (read-only outside writable paths); repeatable `--export` copies artifacts on normal exit, non-zero exit, and timeout, skips overlay whiteouts, sanitizes permissions, preserves safe relative symlinks, and skips export on `SIGTERM` |
 | Adversarial export | Absolute symlinks, relative escapes, multi-hop symlink chains, ancestor symlinks, FIFOs, sparse-file bombs (`--max-export-bytes`), and entry floods (`--max-export-files`) abort with full rollback |
+| Derived rootfs (`--export-rootfs`) | The new rootfs applies file changes, deletions and opaque directories, keeps symlinks verbatim without following them (host canary untouched), drops a planted FIFO with a stderr and JSON report, strips set-id bits, leaves the base rootfs unchanged and no partial output, boots as `--rootfs`, writes nothing after a failed command, and exports from a closed session |
 | PID exhaustion | At most 64 fork attempts reach a configured 16-task limit and increment PID-limit events |
 | Memory exhaustion | Bounded 128 MiB allocation under a 32 MiB cap produces cgroup OOM events |
 | CPU and timeout | CPU statistics report throttling; wall-clock timeout kills the group |

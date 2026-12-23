@@ -15,7 +15,10 @@ those behaviors under the documented policy. `SECURITY_TESTS.md` records the
 specific cases tested; passing them is not an exhaustive security argument.
 
 The caller, wisp and its dependencies, unpacked base rootfs, host kernel and
-administrator, and delegation setup are trusted. The base must not contain
+administrator, and delegation setup are trusted. A rootfs produced by
+`--export-rootfs` is written by a workload: it becomes trusted only because the
+caller chooses to pass it as `--rootfs`, and it is only as trustworthy as the
+run that produced it (use a narrow `--net-allow` for setup runs). The base must not contain
 secrets and must not be modified concurrently. No protection is claimed against
 another hostile host process running as the same user. The runtime must not be
 used as a privileged setuid wisp. The caller controls arguments, writable

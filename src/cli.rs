@@ -34,6 +34,9 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --export SANDBOX:HOST    Export a sandbox file/directory after exit or timeout (repeatable)\n\
   --max-export-bytes BYTES Maximum total bytes copied by --export (default: 256MiB)\n\
   --max-export-files COUNT Maximum total entries copied by --export (default: 4096)\n\
+  --export-rootfs DIR      After the run, write --rootfs plus inputs and changes as a new rootfs at DIR\n\
+  --max-rootfs-bytes BYTES Maximum total bytes written by --export-rootfs (default: 4GiB)\n\
+  --max-rootfs-files COUNT Maximum total entries written by --export-rootfs (default: 200000)\n\
   --net MODE               Network mode: deny (default) or proxy (HTTP/HTTPS/SOCKS5 allowlist)\n\
   --net-allow HOST[:PORT]  Allow outbound proxy target (repeatable; default port 443; supports *.domain.tld)\n\
   --net-allow-private      Allow proxy connections to private/loopback/link-local IPs (default: blocked)\n\
@@ -105,6 +108,16 @@ impl Default for ExportLimits {
     }
 }
 
+impl ExportLimits {
+    /// Defaults for `--export-rootfs`, which copies a whole base image.
+    pub fn rootfs_default() -> Self {
+        Self {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            max_files: 200_000,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct EnvVar {
     pub key: OsString,
@@ -155,6 +168,8 @@ pub struct Config {
     pub inputs: Vec<Transfer>,
     pub exports: Vec<Transfer>,
     pub export_limits: ExportLimits,
+    pub export_rootfs: Option<PathBuf>,
+    pub rootfs_limits: ExportLimits,
     pub network: NetworkPolicy,
     pub eval: Option<EvalConfig>,
 }
@@ -503,6 +518,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut idle_timeout = Duration::from_secs(300);
     let mut saw_idle_timeout = false;
     let mut export_limits = ExportLimits::default();
+    let mut export_rootfs: Option<PathBuf> = None;
+    let mut rootfs_limits = ExportLimits::rootfs_default();
+    let mut saw_rootfs_limits = false;
     let mut check = false;
     let mut recover = false;
     let mut stats = false;
@@ -584,6 +602,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             | "--export"
             | "--max-export-bytes"
             | "--max-export-files"
+            | "--export-rootfs"
+            | "--max-rootfs-bytes"
+            | "--max-rootfs-files"
             | "--net"
             | "--net-allow"
             | "--max-net-bytes"
@@ -696,6 +717,20 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                     "--max-export-bytes" => export_limits.max_bytes = bytes(&value, flag, false)?,
                     "--max-export-files" => {
                         export_limits.max_files = number(&value, flag, false)?
+                    }
+                    "--export-rootfs" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--export-rootfs path contains a NUL byte".into());
+                        }
+                        export_rootfs = Some(PathBuf::from(value));
+                    }
+                    "--max-rootfs-bytes" => {
+                        rootfs_limits.max_bytes = bytes(&value, flag, false)?;
+                        saw_rootfs_limits = true;
+                    }
+                    "--max-rootfs-files" => {
+                        rootfs_limits.max_files = number(&value, flag, false)?;
+                        saw_rootfs_limits = true;
                     }
                     "--rootfs" => rootfs = Some(PathBuf::from(value)),
                     "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
@@ -822,6 +857,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             || saw_idle_timeout
             || !inputs.is_empty()
             || !exports.is_empty()
+            || export_rootfs.is_some()
             || !env_vars.is_empty()
             || !readonly.is_empty()
             || !allow_cmd.is_empty()
@@ -854,6 +890,13 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     }
     if mode != ParseMode::OneShot && (check || saw_double_dash || !command.is_empty()) {
         return Err("wisp session/start does not accept --check or an inline command after --".into());
+    }
+
+    if export_rootfs.is_none() && saw_rootfs_limits {
+        return Err("--max-rootfs-bytes and --max-rootfs-files require --export-rootfs".into());
+    }
+    if check && export_rootfs.is_some() {
+        return Err("--export-rootfs cannot be combined with --check".into());
     }
 
     if stats && stats_json {
@@ -958,6 +1001,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         inputs,
         exports,
         export_limits,
+        export_rootfs,
+        rootfs_limits,
         network,
         eval,
     });
@@ -1266,6 +1311,41 @@ mod tests {
                 max_files: 250
             }
         );
+    }
+    #[test]
+    fn parses_export_rootfs_and_its_limits() {
+        let config = parse_run(&["--rootfs", "/base", "--", "/bin/true"]);
+        assert_eq!(config.export_rootfs, None);
+        assert_eq!(config.rootfs_limits, ExportLimits::rootfs_default());
+        let config = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--export-rootfs",
+            "/host/derived",
+            "--max-rootfs-bytes",
+            "1GiB",
+            "--max-rootfs-files",
+            "5000",
+            "--",
+            "/bin/true",
+        ]);
+        assert_eq!(config.export_rootfs, Some(PathBuf::from("/host/derived")));
+        assert_eq!(
+            config.rootfs_limits,
+            ExportLimits {
+                max_bytes: 1024 * 1024 * 1024,
+                max_files: 5000
+            }
+        );
+        for args in [
+            vec!["--rootfs", "/base", "--max-rootfs-bytes", "1GiB", "--", "/bin/true"],
+            vec!["--rootfs", "/base", "--max-rootfs-files", "10", "--", "/bin/true"],
+            vec!["--rootfs", "/base", "--export-rootfs", "/host/d", "--check"],
+            vec!["--rootfs", "/base", "--export-rootfs", "", "--", "/bin/true"],
+            vec!["--recover", "--export-rootfs", "/host/d"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
     }
     #[test]
     fn rejects_invalid_inputs_exports_and_limits() {

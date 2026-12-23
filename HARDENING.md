@@ -92,6 +92,17 @@ as chmod are outside this policy's coverage. It is not a guarantee that all
 metadata outside writable directories is immutable. Files readable within the
 rootfs are intentionally accessible; do not put secrets in the base image.
 
+`--export-rootfs DIR` runs only after the cgroup is empty and the command
+succeeded. It builds the new tree under a private `.DIR.wisp-partial-*` name in
+DIR's parent and renames it into place with `RENAME_NOREPLACE`, removing the
+partial tree on any error. The base, input and upper layers are merged one entry
+at a time through directory descriptors with `O_NOFOLLOW`: a symlink from an
+earlier layer is replaced, never written through. Overlay whiteouts and opaque
+directories are applied as deletions. FIFOs, sockets and device nodes are
+inspected with `O_PATH` only (never opened) and dropped with a report. Set-id and
+sticky bits and all extended attributes are discarded, and byte and entry limits
+apply to the whole output.
+
 ## Syscall policy
 
 The fixed seccomp profile denies selected mount/root-changing, namespace,

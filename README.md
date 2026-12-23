@@ -16,6 +16,9 @@ x86-64 and ARM64 numbers remain future work.
   overlay for each run (`--disk`, `--disk-inodes`); optional repeatable
   `--input` staging in a read-only lower layer and bounded post-exit `--export`
   artifact extraction via a pinned upper directory descriptor.
+- `--export-rootfs DIR`: save the base rootfs plus a run's inputs and changes
+  as a new rootfs folder, so a setup step (installing packages, for example)
+  runs once and later sandboxes start from its result.
 - Private `/proc` and four selected devices: null, zero, random, and urandom.
 - Configurable cgroup v2 memory/swap, CPU, and task limits, scratch disk/inode
   limits, and a wall-clock timeout.
@@ -147,6 +150,33 @@ timeout, skipped on catchable signal interruption). Exports enforce
 `4096`), strip dangerous permission bits, skip overlay whiteouts, reject special
 files, and preserve only relative symlinks whose full resolution stays inside
 the exported tree.
+
+`--export-rootfs DIR` writes a complete new rootfs at `DIR` after the command
+exits successfully: the base `--rootfs`, then the `--input` files, then
+everything the workload changed, with deletions applied. Pass `DIR` as
+`--rootfs` to later runs or sessions. It is a plain folder; keep several to
+roll back or branch. `DIR` must not exist yet, and nothing is written if the
+command fails, times out or is interrupted. Sessions export when they close.
+Limits are `--max-rootfs-bytes` (default `4GiB`) and `--max-rootfs-files`
+(default `200000`). Files are reflinked where the filesystem supports it.
+
+```sh
+# Install once...
+wisp --rootfs ./alpine --writable / --timeout-ms 120000 \
+  --net proxy --net-allow cdn.alpinelinux.org \
+  --export-rootfs ./alpine-python -- /sbin/apk add --no-cache python3
+# ...then start every sandbox from the result.
+wisp --rootfs ./alpine-python -- /usr/bin/python3 -c 'print("ready")'
+```
+
+A derived rootfs is content the workload wrote. Treat it as trusted only if you
+trust the setup run: a bad package installed there is in every later sandbox.
+FIFOs, sockets and device nodes are dropped (each one is reported on stderr and
+under `rootfs_export.dropped` in the JSON report), set-id bits and extended
+attributes are not copied, and symlinks are kept exactly as written, including
+absolute ones. Inside a sandbox those resolve against the sandbox root, but on
+the host they point at the real filesystem, so host tools must not follow
+symlinks inside a derived rootfs.
 
 Writes are allowed under `/tmp` and `/workspace`. Use repeatable
 `--writable /sandbox/path` arguments to grant additional existing directories.
