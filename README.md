@@ -98,6 +98,27 @@ external `unshare` binary or re-execing Wisp). PID 1 forks the command, which
 inherits every restriction, and stays behind as a trusted init. All processes share the host
 Linux kernel.
 
+## Install
+
+Each [release](https://github.com/MackenzieRouchdy/Wisp/releases) has a static
+Linux binary for x86-64 and for ARM64. It runs on any distribution, since it
+needs no libc on the host. Next to each archive is the JSON report from the
+kernel security suite run against that exact binary (its `binary_sha256` field
+names the binary it tested), and `SHA256SUMS` covers every file:
+
+```sh
+version=v0.1.0 arch=$(uname -m)   # x86_64 or aarch64
+base=https://github.com/MackenzieRouchdy/Wisp/releases/download/$version
+curl -fLO "$base/wisp-$version-$arch-linux.tar.gz" -fLO "$base/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "wisp-$version-$arch-linux.tar.gz"
+./wisp-$version-$arch-linux/wisp --version
+```
+
+Or build from source with `cargo install --locked --git https://github.com/MackenzieRouchdy/Wisp --tag $version`.
+Changes between releases are in [CHANGELOG.md](CHANGELOG.md). Report
+vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
 ## Build and check
 
 Requires Linux on ARM64 or x86-64 and Rust 1.85+ (zero external crates or host
@@ -368,6 +389,8 @@ disk-backed quotas, and bare-metal x86-64/ARM64 benchmark comparisons (including
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md)
+- [Security policy and vulnerability reporting](SECURITY.md)
 - [Threat model](THREAT_MODEL.md)
 - [Security tests and prerequisites](SECURITY_TESTS.md)
 - [Resource limits and delegation](RESOURCE_LIMITS.md)

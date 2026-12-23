@@ -58,6 +58,7 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --check                  Exercise limits, filesystem, hardening, and network isolation\n\
   --recover                Clean up orphaned cgroups, storage, and session sockets\n\
   -h, --help               Show this help\n\
+  -V, --version            Show the Wisp version\n\
 Import options (wisp import; images are read from disk, never pulled):\n\
   --image PATH             OCI image layout directory, or a tar from docker save, podman save or an OCI layout\n\
   --out DIR                Write DIR/rootfs and DIR/wisp-image.json (a repeat import of the same image does nothing)\n\
@@ -204,6 +205,7 @@ pub struct ExecConfig {
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Help,
+    Version,
     Recover {
         state_dir: Option<PathBuf>,
     },
@@ -589,6 +591,14 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             Ok(Action::Help)
         } else {
             Err("--help must be used on its own".into())
+        };
+    }
+    if args.peek().is_some_and(|arg| arg == "--version" || arg == "-V") {
+        args.next();
+        return if args.next().is_none() {
+            Ok(Action::Version)
+        } else {
+            Err("--version must be used on its own".into())
         };
     }
 
