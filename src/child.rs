@@ -3,7 +3,7 @@ use crate::{
     hardening,
     linux as sys,
     network::{self, VerifyMode},
-    signals,
+    session, signals,
 };
 use std::{
     env,
@@ -29,6 +29,7 @@ pub struct Spec<'a> {
     pub disk_inodes: u64,
     pub export_upper: bool,
     pub net_proxy: bool,
+    pub session_mode: bool,
     pub parent_network: &'a Path,
     pub workdir: &'a Path,
     pub env: &'a [EnvVar],
@@ -82,12 +83,13 @@ pub struct SpawnResult {
     pub helper_pid: i32,
     pub upper_sock: Option<OwnedFd>,
     pub proxy_sock: Option<OwnedFd>,
+    pub session_sock: Option<OwnedFd>,
 }
 
 /// Fork the namespace helper from the single-threaded supervisor, join the
 /// sandbox cgroup before unsharing namespaces and writing UID/GID maps, then
 /// fork PID 1 to mount the bounded tmpfs-backed overlay, apply hardening, and
-/// exec the workload. Eliminates both external `unshare` and re-execing `wisp`.
+/// either exec the workload or run the persistent PID-1 session loop.
 pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, String> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
@@ -107,6 +109,13 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, 
     } else {
         (None, None)
     };
+    let (session_parent, session_child) = if spec.session_mode {
+        let (p, c) = sys::socketpair_cloexec()
+            .map_err(|e| format!("create session control socketpair: {e}"))?;
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
     let parent_pid = unsafe { sys::getpid() };
     let helper_pid = unsafe { sys::fork() };
     if helper_pid < 0 {
@@ -116,12 +125,22 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, 
         drop(cg_ready_r);
         drop(upper_parent);
         drop(proxy_parent);
-        run_helper(spec, parent_pid, cgroup_procs, cg_ready_w, upper_child, proxy_child);
+        drop(session_parent);
+        run_helper(
+            spec,
+            parent_pid,
+            cgroup_procs,
+            cg_ready_w,
+            upper_child,
+            proxy_child,
+            session_child,
+        );
     }
     drop(cgroup_procs);
     drop(cg_ready_w);
     drop(upper_child);
     drop(proxy_child);
+    drop(session_child);
     let synced = read_byte(cg_ready_r.as_raw_fd());
     drop(cg_ready_r);
     match synced {
@@ -129,10 +148,12 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, 
             helper_pid,
             upper_sock: upper_parent,
             proxy_sock: proxy_parent,
+            session_sock: session_parent,
         }),
         _ => {
             drop(upper_parent);
             drop(proxy_parent);
+            drop(session_parent);
             let _ = sys::waitpid_checked(helper_pid, 0);
             Err("cannot assign child to cgroup before namespace setup".into())
         }
@@ -142,15 +163,17 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, 
 fn pack_helper_fds(
     a: Option<OwnedFd>,
     b: Option<OwnedFd>,
-) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, u32)> {
-    let mut slots = [a, b];
+    c: Option<OwnedFd>,
+) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>, u32)> {
+    let mut slots = [a, b, c];
     let max_fd = slots
         .iter()
         .flatten()
         .map(|fd| fd.as_raw_fd())
         .max()
-        .unwrap_or(4)
-        .max(4);
+        .unwrap_or(5)
+        .max(5);
+    // Stage above all active FDs first so moving into 3, 4, 5 never collides.
     for (idx, slot) in slots.iter_mut().enumerate() {
         if let Some(fd) = slot.take() {
             *slot = Some(sys::move_fd_cloexec(fd, max_fd + 1 + idx as i32)?);
@@ -163,8 +186,8 @@ fn pack_helper_fds(
             next_target += 1;
         }
     }
-    let [a, b] = slots;
-    Ok((a, b, next_target as u32))
+    let [a, b, c] = slots;
+    Ok((a, b, c, next_target as u32))
 }
 
 fn run_helper(
@@ -174,6 +197,7 @@ fn run_helper(
     cg_ready_w: OwnedFd,
     upper_child: Option<OwnedFd>,
     proxy_child: Option<OwnedFd>,
+    session_child: Option<OwnedFd>,
 ) -> ! {
     // Arm SIGKILL on supervisor death and confirm parent did not die before prctl.
     if unsafe { sys::prctl(1, 9_u64, 0_u64, 0_u64, 0_u64) } < 0
@@ -194,7 +218,8 @@ fn run_helper(
     drop(cg_ready_w);
     // Close all parent-only descriptors (including RunRecord flock and signal
     // pipes) and any extra inherited FDs before unsharing namespaces.
-    let Ok((upper_child, proxy_child, first_close_fd)) = pack_helper_fds(upper_child, proxy_child)
+    let Ok((upper_child, proxy_child, session_child, first_close_fd)) =
+        pack_helper_fds(upper_child, proxy_child, session_child)
     else {
         eprintln!("wisp: prepare helper IPC sockets: {}", io::Error::last_os_error());
         unsafe { sys::_exit(125) };
@@ -251,7 +276,7 @@ fn run_helper(
             unsafe { sys::_exit(125) };
         }
         drop(go_r);
-        match setup_and_exec(spec, upper_child, proxy_child) {
+        match setup_and_exec(spec, upper_child, proxy_child, session_child) {
             Ok(()) => unsafe { sys::_exit(0) },
             Err(error) => {
                 eprintln!("wisp: child setup: {error}");
@@ -262,6 +287,7 @@ fn run_helper(
 
     drop(upper_child);
     drop(proxy_child);
+    drop(session_child);
     drop(ready_w);
     drop(go_r);
     if matches!(read_byte(ready_r.as_raw_fd()), Ok(Some(b'R'))) {
@@ -337,11 +363,12 @@ fn setup_and_exec(
     spec: &Spec<'_>,
     upper_sock: Option<OwnedFd>,
     proxy_sock: Option<OwnedFd>,
+    session_sock: Option<OwnedFd>,
 ) -> Result<(), String> {
     if unsafe { sys::getpid() } != 1 {
         return Err("internal setup must run as PID 1 in a fresh PID namespace".into());
     }
-    if spec.command.is_empty() != spec.check {
+    if !spec.session_mode && spec.command.is_empty() != spec.check {
         return Err("invalid internal workload arguments".into());
     }
     network::verify(spec.parent_network, VerifyMode::Deny)?;
@@ -508,7 +535,21 @@ fn setup_and_exec(
 
     apply_readonly_mounts(spec.readonly)?;
 
-    hardening::apply(spec.writable, spec.allow_exec)?;
+    // Move session_sock (if any) to fd 3 right before hardening so close_range(4, MAX)
+    // preserves ONLY our internal O_CLOEXEC control socket and closes everything else.
+    let session_sock = match session_sock {
+        Some(sock) => Some(
+            sys::move_fd_cloexec(sock, 3)
+                .map_err(|e| format!("prepare session control descriptor: {e}"))?,
+        ),
+        None => None,
+    };
+
+    hardening::apply(
+        spec.writable,
+        spec.allow_exec,
+        session_sock.as_ref().map(|_| 3),
+    )?;
     let verify_mode = if proxy_port.is_some() {
         VerifyMode::ProxyLoopbackUp
     } else {
@@ -520,6 +561,9 @@ fn setup_and_exec(
             env::set_current_dir(spec.workdir),
             &format!("enter workdir {}", spec.workdir.display()),
         )?;
+    }
+    if let Some(sock) = session_sock {
+        return session::run_pid1_loop(sock, spec.workdir, spec.env, proxy_port);
     }
     if spec.check {
         return Ok(());

@@ -6,6 +6,7 @@ use crate::{
     eval::EvalResult,
     linux as sys,
     proxy::NetworkStats,
+    session::CommandAudit,
 };
 use std::{
     collections::BTreeMap,
@@ -156,6 +157,7 @@ pub struct RunReport<'a> {
     pub exports: ExportStats,
     pub network_mode: &'a str,
     pub network: NetworkStats,
+    pub commands: Option<&'a [CommandAudit]>,
     pub eval: Option<&'a EvalResult>,
 }
 
@@ -256,6 +258,16 @@ impl RunReport<'_> {
             self.network.bytes_sent,
             self.network.bytes_received
         );
+        if let Some(cmds) = self.commands {
+            out.push_str(",\"commands\":[");
+            for (i, c) in cmds.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                c.push_json(&mut out);
+            }
+            out.push(']');
+        }
         if let Some(ev) = self.eval {
             out.push_str(",\"eval\":");
             ev.push_json(&mut out);
@@ -306,6 +318,7 @@ mod tests {
                 bytes_sent: 120,
                 bytes_received: 450,
             },
+            commands: None,
             eval: None,
         };
         let json = rep.to_json();

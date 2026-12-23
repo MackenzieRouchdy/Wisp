@@ -8,6 +8,7 @@ mod linux;
 mod network;
 mod proxy;
 mod report;
+mod session;
 mod signals;
 mod state;
 
@@ -156,6 +157,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 disk_inodes: config.limits.disk_inodes,
                 export_upper,
                 net_proxy,
+                session_mode: false,
                 parent_network: &parent_network,
                 workdir: &config.workdir,
                 env: &config.env,
@@ -169,6 +171,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 helper_pid,
                 upper_sock,
                 proxy_sock,
+                session_sock: _,
             } = child::spawn_native(&spec, membership)?;
             directory.1 = false;
             // Start the host-side proxy ONLY after `spawn_native` returns so the
@@ -380,6 +383,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             exports: export_stats,
             network_mode,
             network: network_stats,
+            commands: None,
             eval: eval_result.as_ref(),
         }
         .to_json();
@@ -401,6 +405,46 @@ fn run(config: Config) -> Result<ExitStatus, String> {
 fn main() -> ExitCode {
     let config = match parse_args(env::args_os().skip(1)) {
         Ok(Action::Run(config)) => *config,
+        Ok(Action::Session(config)) => {
+            return match session::run_stdin_session(*config) {
+                Ok(code) => ExitCode::from(code as u8),
+                Err(err) => {
+                    eprintln!("wisp: session: {err}");
+                    ExitCode::from(125)
+                }
+            };
+        }
+        Ok(Action::Start { id, config }) => {
+            return match session::start_detached(id, *config) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("wisp: start: {err}");
+                    ExitCode::from(125)
+                }
+            };
+        }
+        Ok(Action::Exec(exec)) => {
+            return match session::run_exec_client(exec) {
+                Ok(code) => ExitCode::from(code as u8),
+                Err(err) => {
+                    eprintln!("wisp: exec: {err}");
+                    ExitCode::from(125)
+                }
+            };
+        }
+        Ok(Action::Stop {
+            id,
+            state_dir,
+            json,
+        }) => {
+            return match session::run_stop_client(id, state_dir, json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("wisp: stop: {err}");
+                    ExitCode::from(125)
+                }
+            };
+        }
         Ok(Action::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

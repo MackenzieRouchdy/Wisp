@@ -8,18 +8,23 @@ use std::{
 
 pub const USAGE: &str = "Usage: wisp --rootfs <directory> [options] -- <command> [arguments...]\n\
        wisp --rootfs <directory> [options] --check\n\
+       wisp session --rootfs <directory> [options]\n\
+       wisp start --id <id> --rootfs <directory> [options]\n\
+       wisp exec <id> [--state-dir PATH] [--workdir PATH] [--env KEY=VALUE]... [--timeout-ms MS] [--json] -- <command> [arguments...]\n\
+       wisp stop <id> [--state-dir PATH] [--json]\n\
        wisp --recover [--state-dir <directory>]\n\
 \n\
 Options (all limits are enforced; unavailable features are errors):\n\
   --cgroup-parent PATH     Delegated cgroup v2 directory (default: current cgroup)\n\
-  --state-dir PATH         Directory for crash-recovery run state (default: $XDG_RUNTIME_DIR/wisp or /tmp/wisp-state-$UID)\n\
+  --state-dir PATH         Directory for crash-recovery run state and sessions\n\
   --memory BYTES           Memory limit; supports KiB, MiB, GiB (default: 512MiB)\n\
   --swap BYTES             Additional swap allowance (default: 0)\n\
   --disk BYTES             Scratch overlay size limit; supports KiB, MiB, GiB (default: 256MiB)\n\
   --disk-inodes COUNT      Maximum inodes in scratch overlay (default: 16384)\n\
   --pids COUNT             Maximum processes/threads, including setup (default: 128)\n\
   --cpu-percent PERCENT    CPU quota; 100 = one CPU (default: 100)\n\
-  --timeout-ms MS          Wall-clock limit including setup (default: 30000)\n\
+  --timeout-ms MS          Wall-clock limit (default: 30000 one-shot/exec, 300000 session)\n\
+  --idle-timeout-ms MS     Session idle timeout before automatic stop (session/start; default: 300000)\n\
   --writable PATH          Add a writable directory (repeatable; default: /tmp, /workspace)\n\
   --readonly PATH          Protect a sandbox file/directory read-only via bind mount (repeatable)\n\
   --allow-cmd PATH         Restrict executable entrypoints and Landlock EXECUTE (repeatable)\n\
@@ -36,7 +41,7 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --max-net-conns COUNT    Maximum total proxied connections per run (default: 64)\n\
   --eval-cmd PATH          Evaluator executable path inside sandbox\n\
   --eval-arg ARG           Argument passed to --eval-cmd (repeatable)\n\
-  --eval-mode MODE         When to run evaluator: end (default) or each\n\
+  --eval-mode MODE         When to run evaluator: end (default) or each (after every session command)\n\
   --eval-sandbox MODE      Where to run evaluator: fresh (default, clean --net deny sandbox) or same\n\
   --eval-input HOST:SANDBOX Hidden test/file staged only into fresh evaluator sandbox (repeatable)\n\
   --eval-path PATH         Sandbox path snapshotted into fresh evaluator (repeatable; default: /workspace)\n\
@@ -46,13 +51,12 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --stats-json             Print structured JSON run summary to stderr after exit\n\
   --report PATH            Write structured JSON run summary to PATH (refuses symlinks)\n\
   --check                  Exercise limits, filesystem, hardening, and network isolation\n\
-  --recover                Clean up orphaned cgroups and backing storage from crashed/SIGKILLed runs\n\
+  --recover                Clean up orphaned cgroups, storage, and session sockets\n\
   -h, --help               Show this help\n\
 Each run uses a disposable overlay over a trusted base rootfs.\n\
 Requires Linux, rootless overlayfs, and delegated cpu/memory/pids\n\
-controllers. No limits are silently disabled. External networking is denied;\n\
+controllers. No limits are silently disabled. Networking defaults to deny;\n\
 capabilities are dropped and no_new_privs, seccomp, Landlock ABI >= 5 are required.\n\
-This runtime is experimental; network allowlists and a complete security review are pending.\n\
 Exit status: command status, 124 timeout, 125 setup/cleanup error, 128+signal interruption, 2 usage error.";
 
 #[derive(Debug, PartialEq, Clone)]
@@ -94,7 +98,10 @@ pub struct ExportLimits {
 
 impl Default for ExportLimits {
     fn default() -> Self {
-        Self { max_bytes: 256 * 1024 * 1024, max_files: 4096 }
+        Self {
+            max_bytes: 256 * 1024 * 1024,
+            max_files: 4096,
+        }
     }
 }
 
@@ -128,13 +135,14 @@ pub struct EvalConfig {
     pub timeout: Duration,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Config {
     pub rootfs: PathBuf,
     pub command: Vec<OsString>,
     pub cgroup_parent: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub limits: Limits,
+    pub idle_timeout: Duration,
     pub check: bool,
     pub stats: bool,
     pub stats_json: bool,
@@ -151,26 +159,60 @@ pub struct Config {
     pub eval: Option<EvalConfig>,
 }
 
+#[derive(Debug, PartialEq, Clone)]
+pub struct ExecConfig {
+    pub id: String,
+    pub state_dir: Option<PathBuf>,
+    pub workdir: Option<PathBuf>,
+    pub env: Vec<EnvVar>,
+    pub timeout: Duration,
+    pub json: bool,
+    pub command: Vec<OsString>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Help,
-    Recover { state_dir: Option<PathBuf> },
+    Recover {
+        state_dir: Option<PathBuf>,
+    },
     Run(Box<Config>),
+    Session(Box<Config>),
+    Start {
+        id: String,
+        config: Box<Config>,
+    },
+    Exec(ExecConfig),
+    Stop {
+        id: String,
+        state_dir: Option<PathBuf>,
+        json: bool,
+    },
 }
 
 fn number(value: &OsString, flag: &str, allow_zero: bool) -> Result<u64, String> {
-    let number = value.to_str().and_then(|v| v.parse::<u64>().ok())
+    let number = value
+        .to_str()
+        .and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| format!("{flag} requires an unsigned integer"))?;
-    if number == 0 && !allow_zero { return Err(format!("{flag} must be greater than zero")); }
+    if number == 0 && !allow_zero {
+        return Err(format!("{flag} must be greater than zero"));
+    }
     Ok(number)
 }
 
 fn bytes(value: &OsString, flag: &str, allow_zero: bool) -> Result<u64, String> {
     let text = value.to_str().ok_or_else(|| format!("invalid {flag} value"))?;
-    let (digits, multiplier) = [("KiB", 1024_u64), ("MiB", 1024 * 1024), ("GiB", 1024 * 1024 * 1024)]
-        .into_iter().find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|n| (n, scale)))
-        .unwrap_or((text, 1));
-    number(&digits.into(), flag, allow_zero)?.checked_mul(multiplier)
+    let (digits, multiplier) = [
+        ("KiB", 1024_u64),
+        ("MiB", 1024 * 1024),
+        ("GiB", 1024 * 1024 * 1024),
+    ]
+    .into_iter()
+    .find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|n| (n, scale)))
+    .unwrap_or((text, 1));
+    number(&digits.into(), flag, allow_zero)?
+        .checked_mul(multiplier)
         .ok_or_else(|| format!("{flag} is too large"))
 }
 
@@ -181,7 +223,9 @@ fn split_pair(value: &OsString, flag: &str, syntax: &str) -> Result<(PathBuf, Pa
     }
     let mut parts = raw.split(|&b| b == b':');
     let first = parts.next().unwrap_or_default();
-    let second = parts.next().ok_or_else(|| format!("{flag} requires {syntax}"))?;
+    let second = parts
+        .next()
+        .ok_or_else(|| format!("{flag} requires {syntax}"))?;
     if parts.next().is_some() {
         return Err(format!("{flag} requires {syntax} (paths cannot contain ':')"));
     }
@@ -223,6 +267,24 @@ pub fn normalize_sandbox_path(path: &Path, flag: &str) -> Result<PathBuf, String
         return Err(format!("{flag} sandbox path cannot target /proc or /dev"));
     }
     Ok(normalized)
+}
+
+pub fn validate_session_id(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 64 {
+        return Err("session id must be 1 to 64 ASCII characters".into());
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("session id must start with an ASCII letter or digit".into());
+    }
+    if raw.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("session id may contain only [a-zA-Z0-9._-] without '..'".into());
+    }
+    Ok(raw.to_owned())
 }
 
 pub fn split_env(value: &OsString) -> Result<EnvVar, String> {
@@ -268,16 +330,178 @@ pub fn check_allowed_command(cmd0: &OsString, allow_cmd: &[PathBuf]) -> Result<(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    OneShot,
+    Session,
+    Start,
+}
+
+fn parse_exec_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
+    let raw_id = args
+        .next()
+        .ok_or("wisp exec requires <id> followed by -- <command>")?;
+    let id_str = raw_id
+        .to_str()
+        .ok_or("session id must be valid UTF-8")?;
+    if id_str.starts_with('-') {
+        return Err("wisp exec expects <id> as its first argument".into());
+    }
+    let id = validate_session_id(id_str)?;
+    let mut state_dir = None;
+    let mut workdir = None;
+    let mut env_vars = Vec::new();
+    let mut timeout = Duration::from_secs(30);
+    let mut json = false;
+    let mut command = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    while let Some(flag) = args.next() {
+        if flag == "--" {
+            command.extend(args);
+            break;
+        }
+        let flag = flag.to_str().ok_or("option names must be UTF-8")?;
+        if flag != "--env" && !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        match flag {
+            "--json" => json = true,
+            "--state-dir" | "--workdir" | "--env" | "--timeout-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                if value.is_empty() || value == "--" {
+                    return Err(format!("missing value for {flag}"));
+                }
+                match flag {
+                    "--state-dir" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--state-dir path contains a NUL byte".into());
+                        }
+                        state_dir = Some(PathBuf::from(value));
+                    }
+                    "--workdir" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--workdir path contains a NUL byte".into());
+                        }
+                        let path = PathBuf::from(value);
+                        if !path.is_absolute()
+                            || path.components().any(|c| matches!(c, Component::ParentDir))
+                        {
+                            return Err(
+                                "--workdir must be an absolute sandbox path without ..".into()
+                            );
+                        }
+                        workdir = Some(path);
+                    }
+                    "--env" => env_vars.push(split_env(&value)?),
+                    "--timeout-ms" => {
+                        let ms = number(&value, flag, false)?;
+                        if ms > 86_400_000 {
+                            return Err("--timeout-ms must be at most 86400000 (one day)".into());
+                        }
+                        timeout = Duration::from_millis(ms);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Err(format!("unknown option {flag} for wisp exec; command must follow --")),
+        }
+    }
+    if command.first().is_none_or(|arg| arg.is_empty()) {
+        return Err("wisp exec requires a command after --".into());
+    }
+    Ok(Action::Exec(ExecConfig {
+        id,
+        state_dir,
+        workdir,
+        env: env_vars,
+        timeout,
+        json,
+        command,
+    }))
+}
+
+fn parse_stop_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
+    let raw_id = args.next().ok_or("wisp stop requires <id>")?;
+    let id_str = raw_id
+        .to_str()
+        .ok_or("session id must be valid UTF-8")?;
+    if id_str.starts_with('-') {
+        return Err("wisp stop expects <id> as its first argument".into());
+    }
+    let id = validate_session_id(id_str)?;
+    let mut state_dir = None;
+    let mut json = false;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or("option names must be UTF-8")?;
+        if !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        match flag {
+            "--json" => json = true,
+            "--state-dir" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                if value.is_empty() || value.as_bytes().contains(&0) {
+                    return Err("invalid --state-dir value".into());
+                }
+                state_dir = Some(PathBuf::from(value));
+            }
+            _ => return Err(format!("unknown option {flag} for wisp stop")),
+        }
+    }
+    Ok(Action::Stop {
+        id,
+        state_dir,
+        json,
+    })
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|arg| arg == "--help" || arg == "-h") {
         args.next();
-        return if args.next().is_none() { Ok(Action::Help) } else { Err("--help must be used on its own".into()) };
+        return if args.next().is_none() {
+            Ok(Action::Help)
+        } else {
+            Err("--help must be used on its own".into())
+        };
     }
+
+    let mode = match args.peek().and_then(|a| a.to_str()) {
+        Some("session") => {
+            args.next();
+            ParseMode::Session
+        }
+        Some("start") => {
+            args.next();
+            ParseMode::Start
+        }
+        Some("exec") => {
+            args.next();
+            return parse_exec_args(args);
+        }
+        Some("stop") => {
+            args.next();
+            return parse_stop_args(args);
+        }
+        _ => ParseMode::OneShot,
+    };
+
+    let mut session_id: Option<String> = None;
     let mut rootfs = None;
     let mut cgroup_parent = None;
     let mut state_dir = None;
     let mut limits = Limits::default();
+    if mode != ParseMode::OneShot {
+        limits.timeout = Duration::from_secs(300);
+    }
+    let mut idle_timeout = Duration::from_secs(300);
+    let mut saw_idle_timeout = false;
     let mut export_limits = ExportLimits::default();
     let mut check = false;
     let mut recover = false;
@@ -293,11 +517,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut allow_cmd: Vec<PathBuf> = Vec::new();
     let mut inputs: Vec<Transfer> = Vec::new();
     let mut exports: Vec<Transfer> = Vec::new();
-    let mut net_mode: Option<String> = None;
+    let mut net_mode_proxy = false;
     let mut net_allow: Vec<AllowRule> = Vec::new();
     let mut net_allow_private = false;
     let mut max_net_bytes: Option<u64> = None;
     let mut max_net_conns: Option<u64> = None;
+
     let mut eval_cmd: Option<PathBuf> = None;
     let mut eval_args: Vec<OsString> = Vec::new();
     let mut eval_mode: Option<EvalMode> = None;
@@ -306,9 +531,14 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut eval_paths: Vec<PathBuf> = Vec::new();
     let mut eval_workdir: Option<PathBuf> = None;
     let mut eval_timeout: Option<Duration> = None;
+
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
-        if flag == "--" { saw_double_dash = true; command.extend(args); break; }
+        if flag == "--" {
+            saw_double_dash = true;
+            command.extend(args);
+            break;
+        }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
         if !matches!(
             flag,
@@ -322,7 +552,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                 | "--eval-arg"
                 | "--eval-input"
                 | "--eval-path"
-        ) && !seen.insert(flag.to_owned()) {
+        ) && !seen.insert(flag.to_owned())
+        {
             return Err(format!("duplicate option {flag}"));
         }
         match flag {
@@ -331,33 +562,82 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             "--stats" => stats = true,
             "--stats-json" => stats_json = true,
             "--net-allow-private" => net_allow_private = true,
-            "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--disk" |
-            "--disk-inodes" | "--pids" | "--cpu-percent" | "--timeout-ms" | "--writable" |
-            "--readonly" | "--allow-cmd" | "--workdir" | "--env" | "--report" |
-            "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" |
-            "--net-allow" | "--max-net-bytes" | "--max-net-conns" | "--eval-cmd" | "--eval-arg" |
-            "--eval-mode" | "--eval-sandbox" | "--eval-input" | "--eval-path" |
-            "--eval-workdir" | "--eval-timeout-ms" => {
-                let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
-                if value.is_empty() || value == "--" { return Err(format!("missing value for {flag}")); }
+            "--id"
+            | "--rootfs"
+            | "--cgroup-parent"
+            | "--state-dir"
+            | "--memory"
+            | "--swap"
+            | "--disk"
+            | "--disk-inodes"
+            | "--pids"
+            | "--cpu-percent"
+            | "--timeout-ms"
+            | "--idle-timeout-ms"
+            | "--writable"
+            | "--readonly"
+            | "--allow-cmd"
+            | "--workdir"
+            | "--env"
+            | "--report"
+            | "--input"
+            | "--export"
+            | "--max-export-bytes"
+            | "--max-export-files"
+            | "--net"
+            | "--net-allow"
+            | "--max-net-bytes"
+            | "--max-net-conns"
+            | "--eval-cmd"
+            | "--eval-arg"
+            | "--eval-mode"
+            | "--eval-sandbox"
+            | "--eval-input"
+            | "--eval-path"
+            | "--eval-workdir"
+            | "--eval-timeout-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                if value.is_empty() && flag != "--eval-arg" {
+                    return Err(format!("missing value for {flag}"));
+                }
+                if value == "--" && flag != "--eval-arg" {
+                    return Err(format!("missing value for {flag}"));
+                }
                 match flag {
+                    "--id" => {
+                        let s = value.to_str().ok_or("--id must be valid UTF-8")?;
+                        session_id = Some(validate_session_id(s)?);
+                    }
                     "--net" => {
-                        let mode = value.to_str().ok_or("invalid --net value")?;
-                        if !matches!(mode, "deny" | "proxy") {
-                            return Err("--net supports only deny or proxy; host networking is not implemented".into());
+                        if value == "deny" {
+                            net_mode_proxy = false;
+                        } else if value == "proxy" {
+                            net_mode_proxy = true;
+                        } else {
+                            return Err(
+                                "--net supports only deny or proxy; host networking is not implemented"
+                                    .into(),
+                            );
                         }
-                        net_mode = Some(mode.to_owned());
                     }
                     "--net-allow" => {
-                        let raw = value.to_str().ok_or("--net-allow must be valid UTF-8")?;
+                        let raw = value
+                            .to_str()
+                            .ok_or("--net-allow requires a valid ASCII host[:port]")?;
                         net_allow.push(network::parse_allow_rule(raw)?);
                     }
                     "--max-net-bytes" => max_net_bytes = Some(bytes(&value, flag, false)?),
                     "--max-net-conns" => max_net_conns = Some(number(&value, flag, false)?),
                     "--writable" => {
                         let path = PathBuf::from(value);
-                        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-                            return Err("--writable must be an absolute sandbox path without ..".into());
+                        if !path.is_absolute()
+                            || path.components().any(|c| matches!(c, Component::ParentDir))
+                        {
+                            return Err(
+                                "--writable must be an absolute sandbox path without ..".into()
+                            );
                         }
                         writable.push(path);
                     }
@@ -378,8 +658,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                             return Err("--workdir path contains a NUL byte".into());
                         }
                         let path = PathBuf::from(value);
-                        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-                            return Err("--workdir must be an absolute sandbox path without ..".into());
+                        if !path.is_absolute()
+                            || path.components().any(|c| matches!(c, Component::ParentDir))
+                        {
+                            return Err(
+                                "--workdir must be an absolute sandbox path without ..".into()
+                            );
                         }
                         workdir = path;
                     }
@@ -393,7 +677,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                     "--input" => {
                         let (host, raw_sandbox) = split_pair(&value, flag, "HOST:SANDBOX")?;
                         let sandbox = normalize_sandbox_path(&raw_sandbox, flag)?;
-                        if inputs.iter().any(|existing| paths_overlap(&existing.sandbox, &sandbox)) {
+                        if inputs
+                            .iter()
+                            .any(|existing| paths_overlap(&existing.sandbox, &sandbox))
+                        {
                             return Err(format!(
                                 "--input sandbox path {} overlaps another --input target",
                                 sandbox.display()
@@ -407,7 +694,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                         exports.push(Transfer { host, sandbox });
                     }
                     "--max-export-bytes" => export_limits.max_bytes = bytes(&value, flag, false)?,
-                    "--max-export-files" => export_limits.max_files = number(&value, flag, false)?,
+                    "--max-export-files" => {
+                        export_limits.max_files = number(&value, flag, false)?
+                    }
                     "--rootfs" => rootfs = Some(PathBuf::from(value)),
                     "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
                     "--state-dir" => {
@@ -423,12 +712,26 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                     "--pids" => limits.pids = number(&value, flag, false)?,
                     "--cpu-percent" => {
                         limits.cpu_percent = number(&value, flag, false)?;
-                        if limits.cpu_percent > 100_000 { return Err("--cpu-percent must be at most 100000".into()); }
+                        if limits.cpu_percent > 100_000 {
+                            return Err("--cpu-percent must be at most 100000".into());
+                        }
                     }
                     "--timeout-ms" => {
                         let ms = number(&value, flag, false)?;
-                        if ms > 86_400_000 { return Err("--timeout-ms must be at most 86400000 (one day)".into()); }
+                        if ms > 86_400_000 {
+                            return Err("--timeout-ms must be at most 86400000 (one day)".into());
+                        }
                         limits.timeout = Duration::from_millis(ms);
+                    }
+                    "--idle-timeout-ms" => {
+                        let ms = number(&value, flag, false)?;
+                        if ms > 86_400_000 {
+                            return Err(
+                                "--idle-timeout-ms must be at most 86400000 (one day)".into()
+                            );
+                        }
+                        idle_timeout = Duration::from_millis(ms);
+                        saw_idle_timeout = true;
                     }
                     "--eval-cmd" => {
                         eval_cmd = Some(normalize_sandbox_path(&PathBuf::from(value), flag)?);
@@ -503,24 +806,30 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             _ => return Err(format!("unknown option {flag}; command must follow --")),
         }
     }
+
     if recover {
+        if mode != ParseMode::OneShot {
+            return Err("--recover cannot be combined with session subcommands".into());
+        }
         let disallowed = saw_double_dash
             || check
             || stats
             || stats_json
             || report.is_some()
-            || !env_vars.is_empty()
             || rootfs.is_some()
             || cgroup_parent.is_some()
+            || session_id.is_some()
+            || saw_idle_timeout
             || !inputs.is_empty()
             || !exports.is_empty()
+            || !env_vars.is_empty()
+            || !readonly.is_empty()
+            || !allow_cmd.is_empty()
             || !net_allow.is_empty()
             || net_allow_private
             || max_net_bytes.is_some()
             || max_net_conns.is_some()
-            || net_mode.is_some()
-            || !readonly.is_empty()
-            || !allow_cmd.is_empty()
+            || net_mode_proxy
             || eval_cmd.is_some()
             || !eval_args.is_empty()
             || eval_mode.is_some()
@@ -536,42 +845,56 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         }
         return Ok(Action::Recover { state_dir });
     }
+
+    if mode != ParseMode::Start && session_id.is_some() {
+        return Err("--id is only valid with wisp start".into());
+    }
+    if mode == ParseMode::OneShot && saw_idle_timeout {
+        return Err("--idle-timeout-ms is only valid with wisp session or wisp start".into());
+    }
+    if mode != ParseMode::OneShot && (check || saw_double_dash || !command.is_empty()) {
+        return Err("wisp session/start does not accept --check or an inline command after --".into());
+    }
+
     if stats && stats_json {
         return Err("--stats and --stats-json cannot be combined".into());
     }
-    let network = match net_mode.as_deref().unwrap_or("deny") {
-        "deny" => {
-            if !net_allow.is_empty()
-                || net_allow_private
-                || max_net_bytes.is_some()
-                || max_net_conns.is_some()
-            {
-                return Err(
-                    "--net-allow, --net-allow-private, --max-net-bytes, and --max-net-conns require --net proxy"
-                        .into(),
-                );
-            }
-            NetworkPolicy::Deny
+
+    let network = if net_mode_proxy {
+        if net_allow.is_empty() {
+            return Err("--net proxy requires at least one --net-allow rule".into());
         }
-        "proxy" => {
-            if net_allow.is_empty() {
-                return Err("--net proxy requires at least one --net-allow HOST[:PORT] rule".into());
-            }
-            let defaults = ProxyConfig::default();
-            NetworkPolicy::Proxy(ProxyConfig {
-                allow: net_allow,
-                allow_private: net_allow_private,
-                max_bytes: max_net_bytes.unwrap_or(defaults.max_bytes),
-                max_conns: max_net_conns.unwrap_or(defaults.max_conns),
-            })
+        let defaults = ProxyConfig::default();
+        NetworkPolicy::Proxy(ProxyConfig {
+            allow: net_allow,
+            allow_private: net_allow_private,
+            max_bytes: max_net_bytes.unwrap_or(defaults.max_bytes),
+            max_conns: max_net_conns.unwrap_or(defaults.max_conns),
+        })
+    } else {
+        if !net_allow.is_empty() {
+            return Err("--net-allow requires --net proxy".into());
         }
-        _ => unreachable!(),
+        if net_allow_private {
+            return Err("--net-allow-private requires --net proxy".into());
+        }
+        if max_net_bytes.is_some() {
+            return Err("--max-net-bytes requires --net proxy".into());
+        }
+        if max_net_conns.is_some() {
+            return Err("--max-net-conns requires --net proxy".into());
+        }
+        NetworkPolicy::Deny
     };
+
     let eval = if let Some(cmd) = eval_cmd {
         let e_mode = eval_mode.unwrap_or(EvalMode::End);
         let e_sandbox = eval_sandbox.unwrap_or(EvalSandbox::Fresh);
-        if e_sandbox == EvalSandbox::Same {
-            return Err("--eval-sandbox same requires a persistent session".into());
+        if mode == ParseMode::OneShot && e_sandbox == EvalSandbox::Same {
+            return Err("--eval-sandbox same requires wisp session or wisp start".into());
+        }
+        if e_sandbox == EvalSandbox::Same && (!eval_inputs.is_empty() || !eval_paths.is_empty()) {
+            return Err("--eval-input and --eval-path require --eval-sandbox fresh".into());
         }
         let paths = if eval_paths.is_empty() {
             vec![PathBuf::from("/workspace")]
@@ -601,20 +924,28 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         }
         None
     };
+
     let rootfs = rootfs.ok_or("expected --rootfs <directory>")?;
-    if check && !command.is_empty() { return Err("--check cannot be combined with a command".into()); }
-    if !check && command.first().is_none_or(|arg| arg.is_empty()) {
-        return Err("missing command after --".into());
+
+    if mode == ParseMode::OneShot {
+        if check && !command.is_empty() {
+            return Err("--check cannot be combined with a command".into());
+        }
+        if !check && command.first().is_none_or(|arg| arg.is_empty()) {
+            return Err("missing command after --".into());
+        }
+        if !check && !allow_cmd.is_empty() {
+            check_allowed_command(&command[0], &allow_cmd)?;
+        }
     }
-    if !check {
-        check_allowed_command(&command[0], &allow_cmd)?;
-    }
-    Ok(Action::Run(Box::new(Config {
+
+    let config = Box::new(Config {
         rootfs,
         command,
         cgroup_parent,
         state_dir,
         limits,
+        idle_timeout,
         check,
         stats,
         stats_json,
@@ -629,7 +960,16 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         export_limits,
         network,
         eval,
-    })))
+    });
+
+    match mode {
+        ParseMode::OneShot => Ok(Action::Run(config)),
+        ParseMode::Session => Ok(Action::Session(config)),
+        ParseMode::Start => {
+            let id = session_id.ok_or("wisp start requires --id <id>")?;
+            Ok(Action::Start { id, config })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -646,23 +986,57 @@ mod tests {
     }
     #[test]
     fn parses_limits_and_check() {
-        let c = parse_run(&["--rootfs", "/base", "--memory", "64MiB", "--swap", "1GiB",
-            "--disk", "32MiB", "--disk-inodes", "2048", "--pids", "32",
-            "--cpu-percent", "50", "--timeout-ms", "1500", "--cgroup-parent", "/delegated",
-            "--state-dir", "/tmp/wisp-state", "--stats", "--check"]);
-        assert_eq!(c.limits, Limits { memory: 64*1024*1024, swap: 1024*1024*1024,
-            disk: 32*1024*1024, disk_inodes: 2048, pids: 32,
-            cpu_percent: 50, timeout: Duration::from_millis(1500) });
+        let c = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--memory",
+            "64MiB",
+            "--swap",
+            "1GiB",
+            "--disk",
+            "32MiB",
+            "--disk-inodes",
+            "2048",
+            "--pids",
+            "32",
+            "--cpu-percent",
+            "50",
+            "--timeout-ms",
+            "1500",
+            "--cgroup-parent",
+            "/delegated",
+            "--state-dir",
+            "/tmp/wisp-state",
+            "--stats",
+            "--check",
+        ]);
+        assert_eq!(
+            c.limits,
+            Limits {
+                memory: 64 * 1024 * 1024,
+                swap: 1024 * 1024 * 1024,
+                disk: 32 * 1024 * 1024,
+                disk_inodes: 2048,
+                pids: 32,
+                cpu_percent: 50,
+                timeout: Duration::from_millis(1500),
+            }
+        );
         assert!(c.check && c.stats);
         assert_eq!(c.cgroup_parent, Some("/delegated".into()));
         assert_eq!(c.state_dir, Some("/tmp/wisp-state".into()));
     }
     #[test]
     fn parses_recover_and_rejects_mixed_recover_flags() {
-        assert_eq!(parse(&["--recover"]).unwrap(), Action::Recover { state_dir: None });
+        assert_eq!(
+            parse(&["--recover"]).unwrap(),
+            Action::Recover { state_dir: None }
+        );
         assert_eq!(
             parse(&["--recover", "--state-dir", "/tmp/state"]).unwrap(),
-            Action::Recover { state_dir: Some("/tmp/state".into()) }
+            Action::Recover {
+                state_dir: Some("/tmp/state".into())
+            }
         );
         for args in [
             vec!["--recover", "--rootfs", "/base"],
@@ -671,28 +1045,76 @@ mod tests {
             vec!["--recover", "--memory", "64MiB"],
             vec!["--recover", "--stats"],
             vec!["--recover", "--recover"],
+            vec!["--recover", "--readonly", "/workspace/a"],
+            vec!["--recover", "--allow-cmd", "/bin/true"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
     }
     #[test]
     fn rejects_invalid_limits() {
-        for (flag, value) in [("--memory", "0"), ("--memory", "18446744073709551615GiB"),
-            ("--disk", "0"), ("--disk", "18446744073709551615GiB"), ("--disk", "1MB"),
-            ("--disk-inodes", "0"), ("--disk-inodes", "-1"),
-            ("--pids", "-1"), ("--pids", "0"), ("--cpu-percent", "0"), ("--cpu-percent", "100001"),
-            ("--timeout-ms", "0"), ("--timeout-ms", "86400001"), ("--memory", "1MB")] {
-            assert!(parse(&["--rootfs", "/base", flag, value, "--check"]).is_err(), "{flag} {value}");
+        for (flag, value) in [
+            ("--memory", "0"),
+            ("--memory", "18446744073709551615GiB"),
+            ("--disk", "0"),
+            ("--disk", "18446744073709551615GiB"),
+            ("--disk", "1MB"),
+            ("--disk-inodes", "0"),
+            ("--disk-inodes", "-1"),
+            ("--pids", "-1"),
+            ("--pids", "0"),
+            ("--cpu-percent", "0"),
+            ("--cpu-percent", "100001"),
+            ("--timeout-ms", "0"),
+            ("--timeout-ms", "86400001"),
+            ("--memory", "1MB"),
+        ] {
+            assert!(
+                parse(&["--rootfs", "/base", flag, value, "--check"]).is_err(),
+                "{flag} {value}"
+            );
         }
-        assert!(parse(&["--rootfs", "/base", "--memory", "1MiB", "--memory", "2MiB", "--check"]).is_err());
-        assert!(parse(&["--rootfs", "/base", "--disk", "1MiB", "--disk", "2MiB", "--check"]).is_err());
-        assert!(parse(&["--rootfs", "/base", "--disk-inodes", "16", "--disk-inodes", "32", "--check"]).is_err());
+        assert!(
+            parse(&["--rootfs", "/base", "--memory", "1MiB", "--memory", "2MiB", "--check"])
+                .is_err()
+        );
+        assert!(
+            parse(&["--rootfs", "/base", "--disk", "1MiB", "--disk", "2MiB", "--check"]).is_err()
+        );
+        assert!(
+            parse(&[
+                "--rootfs",
+                "/base",
+                "--disk-inodes",
+                "16",
+                "--disk-inodes",
+                "32",
+                "--check"
+            ])
+            .is_err()
+        );
         assert!(parse(&["--rootfs", "/base", "--check", "--", "/bin/true"]).is_err());
     }
     #[test]
     fn writable_paths_are_explicit_absolute_and_repeatable() {
-        let config = parse_run(&["--rootfs", "/base", "--writable", "/etc", "--writable", "/opt", "--check"]);
-        assert_eq!(config.writable, vec![PathBuf::from("/tmp"), "/workspace".into(), "/etc".into(), "/opt".into()]);
+        let config = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--writable",
+            "/etc",
+            "--writable",
+            "/opt",
+            "--check",
+        ]);
+        assert_eq!(
+            config.writable,
+            vec![
+                PathBuf::from("/tmp"),
+                "/workspace".into(),
+                "/etc".into(),
+                "/opt".into()
+            ]
+        );
         for path in ["relative", "/workspace/../etc"] {
             assert!(parse(&["--rootfs", "/base", "--writable", path, "--check"]).is_err());
         }
@@ -713,13 +1135,49 @@ mod tests {
         assert!(parse(&["--rootfs", "/base", "--net", "proxy", "--check"]).is_err());
         for args in [
             vec!["--rootfs", "/base", "--net-allow", "example.com", "--check"],
-            vec!["--rootfs", "/base", "--net", "deny", "--net-allow", "example.com", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--net",
+                "deny",
+                "--net-allow",
+                "example.com",
+                "--check",
+            ],
             vec!["--rootfs", "/base", "--net-allow-private", "--check"],
             vec!["--rootfs", "/base", "--max-net-bytes", "1MiB", "--check"],
             vec!["--rootfs", "/base", "--max-net-conns", "10", "--check"],
-            vec!["--rootfs", "/base", "--net", "proxy", "--net-allow", "example.com", "--max-net-bytes", "0", "--check"],
-            vec!["--rootfs", "/base", "--net", "proxy", "--net-allow", "example.com", "--max-net-conns", "0", "--check"],
-            vec!["--rootfs", "/base", "--net", "proxy", "--net-allow", "*.com", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--net",
+                "proxy",
+                "--net-allow",
+                "example.com",
+                "--max-net-bytes",
+                "0",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--net",
+                "proxy",
+                "--net-allow",
+                "example.com",
+                "--max-net-conns",
+                "0",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--net",
+                "proxy",
+                "--net-allow",
+                "*.com",
+                "--check",
+            ],
             vec!["--recover", "--net", "proxy", "--net-allow", "example.com"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
@@ -759,24 +1217,55 @@ mod tests {
     #[test]
     fn parses_repeatable_inputs_exports_and_export_limits() {
         let config = parse_run(&[
-            "--rootfs", "/base",
-            "--input", "/host/a.txt:/workspace/a.txt",
-            "--input", "/host/dir:/inputs/./dir/",
-            "--export", "/workspace/out:/host/out",
-            "--export", "/tmp/log.txt:/host/log.txt",
-            "--max-export-bytes", "8MiB",
-            "--max-export-files", "250",
+            "--rootfs",
+            "/base",
+            "--input",
+            "/host/a.txt:/workspace/a.txt",
+            "--input",
+            "/host/dir:/inputs/./dir/",
+            "--export",
+            "/workspace/out:/host/out",
+            "--export",
+            "/tmp/log.txt:/host/log.txt",
+            "--max-export-bytes",
+            "8MiB",
+            "--max-export-files",
+            "250",
             "--check",
         ]);
-        assert_eq!(config.inputs, vec![
-            Transfer { host: "/host/a.txt".into(), sandbox: "/workspace/a.txt".into() },
-            Transfer { host: "/host/dir".into(), sandbox: "/inputs/dir".into() },
-        ]);
-        assert_eq!(config.exports, vec![
-            Transfer { host: "/host/out".into(), sandbox: "/workspace/out".into() },
-            Transfer { host: "/host/log.txt".into(), sandbox: "/tmp/log.txt".into() },
-        ]);
-        assert_eq!(config.export_limits, ExportLimits { max_bytes: 8 * 1024 * 1024, max_files: 250 });
+        assert_eq!(
+            config.inputs,
+            vec![
+                Transfer {
+                    host: "/host/a.txt".into(),
+                    sandbox: "/workspace/a.txt".into()
+                },
+                Transfer {
+                    host: "/host/dir".into(),
+                    sandbox: "/inputs/dir".into()
+                },
+            ]
+        );
+        assert_eq!(
+            config.exports,
+            vec![
+                Transfer {
+                    host: "/host/out".into(),
+                    sandbox: "/workspace/out".into()
+                },
+                Transfer {
+                    host: "/host/log.txt".into(),
+                    sandbox: "/tmp/log.txt".into()
+                },
+            ]
+        );
+        assert_eq!(
+            config.export_limits,
+            ExportLimits {
+                max_bytes: 8 * 1024 * 1024,
+                max_files: 250
+            }
+        );
     }
     #[test]
     fn rejects_invalid_inputs_exports_and_limits() {
@@ -784,22 +1273,80 @@ mod tests {
             vec!["--rootfs", "/base", "--input", "/only-one-part", "--check"],
             vec!["--rootfs", "/base", "--input", ":/workspace/a", "--check"],
             vec!["--rootfs", "/base", "--input", "/host/a:", "--check"],
-            vec!["--rootfs", "/base", "--input", "/host/a:b:/workspace/a", "--check"],
-            vec!["--rootfs", "/base", "--input", "/host/a:relative", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--input",
+                "/host/a:b:/workspace/a",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--input",
+                "/host/a:relative",
+                "--check",
+            ],
             vec!["--rootfs", "/base", "--input", "/host/a:/", "--check"],
             vec!["--rootfs", "/base", "--input", "/host/a:/proc/1", "--check"],
-            vec!["--rootfs", "/base", "--input", "/host/a:/dev/null", "--check"],
-            vec!["--rootfs", "/base", "--input", "/host/a:/workspace/../etc/passwd", "--check"],
-            vec!["--rootfs", "/base", "--input", "/host/a:/workspace/x", "--input", "/host/b:/workspace/x/y", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--input",
+                "/host/a:/dev/null",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--input",
+                "/host/a:/workspace/../etc/passwd",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--input",
+                "/host/a:/workspace/x",
+                "--input",
+                "/host/b:/workspace/x/y",
+                "--check",
+            ],
             vec!["--rootfs", "/base", "--export", "/only-one-part", "--check"],
-            vec!["--rootfs", "/base", "--export", "relative:/host/out", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--export",
+                "relative:/host/out",
+                "--check",
+            ],
             vec!["--rootfs", "/base", "--export", "/:/host/out", "--check"],
             vec!["--rootfs", "/base", "--export", "/proc:/host/out", "--check"],
-            vec!["--rootfs", "/base", "--export", "/dev/null:/host/out", "--check"],
-            vec!["--rootfs", "/base", "--export", "/workspace/../etc:/host/out", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--export",
+                "/dev/null:/host/out",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--export",
+                "/workspace/../etc:/host/out",
+                "--check",
+            ],
             vec!["--rootfs", "/base", "--max-export-bytes", "0", "--check"],
             vec!["--rootfs", "/base", "--max-export-files", "0", "--check"],
-            vec!["--rootfs", "/base", "--max-export-bytes", "1MiB", "--max-export-bytes", "2MiB", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--max-export-bytes",
+                "1MiB",
+                "--max-export-bytes",
+                "2MiB",
+                "--check",
+            ],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
@@ -851,12 +1398,34 @@ mod tests {
 
         for args in [
             vec!["--rootfs", "/base", "--workdir", "relative", "--check"],
-            vec!["--rootfs", "/base", "--workdir", "/workspace/../etc", "--check"],
-            vec!["--rootfs", "/base", "--workdir", "/tmp", "--workdir", "/workspace", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--workdir",
+                "/workspace/../etc",
+                "--check",
+            ],
+            vec![
+                "--rootfs",
+                "/base",
+                "--workdir",
+                "/tmp",
+                "--workdir",
+                "/workspace",
+                "--check",
+            ],
             vec!["--rootfs", "/base", "--env", "NOEQUALS", "--check"],
             vec!["--rootfs", "/base", "--env", "=value", "--check"],
             vec!["--rootfs", "/base", "--stats", "--stats-json", "--check"],
-            vec!["--rootfs", "/base", "--report", "/tmp/a.json", "--report", "/tmp/b.json", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--report",
+                "/tmp/a.json",
+                "--report",
+                "/tmp/b.json",
+                "--check",
+            ],
             vec!["--recover", "--workdir", "/workspace"],
             vec!["--recover", "--env", "FOO=bar"],
             vec!["--recover", "--stats-json"],
@@ -867,21 +1436,101 @@ mod tests {
     }
 
     #[test]
-    fn parses_readonly_and_allow_cmd_options() {
-        let cfg = parse_run(&[
+    fn parses_sessions_readonly_allow_cmd_and_eval_options() {
+        let Action::Session(sess) = parse(&[
+            "session",
             "--rootfs",
             "/base",
+            "--idle-timeout-ms",
+            "5000",
             "--readonly",
             "/workspace/tests",
             "--allow-cmd",
             "/bin/echo",
+            "--eval-cmd",
+            "/bin/sh",
+            "--eval-arg",
+            "-c",
+            "--eval-arg",
+            "exit 0",
+            "--eval-mode",
+            "each",
+            "--eval-sandbox",
+            "fresh",
+            "--eval-input",
+            "/host/hidden:/tests",
+            "--eval-path",
+            "/workspace/src",
+            "--eval-timeout-ms",
+            "2500",
+        ])
+        .unwrap()
+        else {
+            panic!("expected Session");
+        };
+        assert_eq!(sess.idle_timeout, Duration::from_millis(5000));
+        assert_eq!(sess.readonly, vec![PathBuf::from("/workspace/tests")]);
+        assert_eq!(sess.allow_cmd, vec![PathBuf::from("/bin/echo")]);
+        let ev = sess.eval.unwrap();
+        assert_eq!(ev.cmd, PathBuf::from("/bin/sh"));
+        assert_eq!(ev.args, vec![OsString::from("-c"), OsString::from("exit 0")]);
+        assert_eq!(ev.mode, EvalMode::Each);
+        assert_eq!(ev.sandbox, EvalSandbox::Fresh);
+        assert_eq!(ev.paths, vec![PathBuf::from("/workspace/src")]);
+        assert_eq!(ev.timeout, Duration::from_millis(2500));
+
+        let Action::Start { id, config } = parse(&[
+            "start",
+            "--id",
+            "bench_1",
+            "--rootfs",
+            "/base",
+            "--eval-cmd",
+            "/bin/true",
+            "--eval-sandbox",
+            "same",
+        ])
+        .unwrap()
+        else {
+            panic!("expected Start");
+        };
+        assert_eq!(id, "bench_1");
+        assert_eq!(config.eval.unwrap().sandbox, EvalSandbox::Same);
+
+        let Action::Exec(exec) = parse(&[
+            "exec",
+            "bench_1",
+            "--workdir",
+            "/workspace",
+            "--env",
+            "A=1",
+            "--timeout-ms",
+            "1200",
+            "--json",
             "--",
             "/bin/echo",
-            "ok",
-        ]);
-        assert_eq!(cfg.readonly, vec![PathBuf::from("/workspace/tests")]);
-        assert_eq!(cfg.allow_cmd, vec![PathBuf::from("/bin/echo")]);
+            "hi",
+        ])
+        .unwrap()
+        else {
+            panic!("expected Exec");
+        };
+        assert_eq!(exec.id, "bench_1");
+        assert_eq!(exec.workdir, Some(PathBuf::from("/workspace")));
+        assert_eq!(exec.timeout, Duration::from_millis(1200));
+        assert!(exec.json);
+        assert_eq!(exec.command, vec![OsString::from("/bin/echo"), OsString::from("hi")]);
 
+        assert_eq!(
+            parse(&["stop", "bench_1", "--json"]).unwrap(),
+            Action::Stop {
+                id: "bench_1".into(),
+                state_dir: None,
+                json: true,
+            }
+        );
+
+        // One-shot --allow-cmd rejects disallowed command at parse time.
         assert!(parse(&[
             "--rootfs",
             "/base",
@@ -893,50 +1542,29 @@ mod tests {
             "id"
         ])
         .is_err());
+        assert!(parse(&[
+            "--rootfs",
+            "/base",
+            "--allow-cmd",
+            "/bin/echo",
+            "--",
+            "/bin/echo",
+            "ok"
+        ])
+        .is_ok());
 
         for bad in [
+            vec!["start", "--rootfs", "/base"],
+            vec!["start", "--id", "../bad", "--rootfs", "/base"],
+            vec!["start", "--id", "bad/id", "--rootfs", "/base"],
+            vec!["session", "--rootfs", "/base", "--", "/bin/true"],
+            vec!["session", "--rootfs", "/base", "--check"],
+            vec!["exec", "bench_1"],
+            vec!["exec", "bench_1", "--"],
+            vec!["stop"],
             vec!["--rootfs", "/base", "--readonly", "/", "--check"],
             vec!["--rootfs", "/base", "--readonly", "/proc/1", "--check"],
             vec!["--rootfs", "/base", "--allow-cmd", "relative", "--check"],
-            vec!["--recover", "--readonly", "/workspace/tests"],
-            vec!["--recover", "--allow-cmd", "/bin/echo"],
-        ] {
-            assert!(parse(&bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn parses_and_validates_eval_options() {
-        let cfg = parse_run(&[
-            "--rootfs",
-            "/base",
-            "--eval-cmd",
-            "/bin/sh",
-            "--eval-arg",
-            "-c",
-            "--eval-arg",
-            "exit 0",
-            "--eval-mode",
-            "end",
-            "--eval-sandbox",
-            "fresh",
-            "--eval-input",
-            "/host/hidden:/tests",
-            "--eval-path",
-            "/workspace/src",
-            "--eval-timeout-ms",
-            "2500",
-            "--check",
-        ]);
-        let ev = cfg.eval.unwrap();
-        assert_eq!(ev.cmd, PathBuf::from("/bin/sh"));
-        assert_eq!(ev.args, vec![OsString::from("-c"), OsString::from("exit 0")]);
-        assert_eq!(ev.mode, EvalMode::End);
-        assert_eq!(ev.sandbox, EvalSandbox::Fresh);
-        assert_eq!(ev.paths, vec![PathBuf::from("/workspace/src")]);
-        assert_eq!(ev.timeout, Duration::from_millis(2500));
-
-        for bad in [
             vec!["--rootfs", "/base", "--eval-mode", "each", "--check"],
             vec![
                 "--rootfs",
@@ -947,7 +1575,18 @@ mod tests {
                 "same",
                 "--check",
             ],
-            vec!["--recover", "--eval-cmd", "/bin/true"],
+            vec![
+                "session",
+                "--rootfs",
+                "/base",
+                "--eval-cmd",
+                "/bin/true",
+                "--eval-sandbox",
+                "same",
+                "--eval-input",
+                "/host/a:/tests",
+            ],
+            vec!["--rootfs", "/base", "--idle-timeout-ms", "1000", "--check"],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }

@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 39 unit tests and 23 grouped kernel cases.
+A successful run currently reports 41 unit tests and 25 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -102,6 +102,8 @@ cargo test --bin wisp
 | Startup cancellation | SIGTERM after backing-directory creation cleans partially prepared state; exact interrupted instruction is scheduling dependent |
 | Uncatchable termination | SIGKILL stops descendants through the helper parent-death chain; `wisp --recover` reclaims the orphaned cgroup, backing storage, and state record while leaving a concurrent live sandbox in the same `--state-dir` untouched |
 | Read-only mounts & command allowlist | `--readonly` bind mounts reject write/truncate/unlink inside `/workspace` while siblings remain writable; `--allow-cmd` blocks unauthorized entrypoints at the supervisor and blocks other binaries and newly written scripts via Landlock `EXECUTE` |
+| Interactive `wisp session` | Stdin/stdout JSON session preserves `/workspace` across commands, reaps stray background processes, survives per-command timeouts, enforces `--allow-cmd` and `--readonly`, runs `--eval-mode each --eval-sandbox fresh` with hidden `--eval-input`, and writes command audit logs |
+| Detached `wisp start`/`exec`/`stop` | Private `0600` UNIX-socket sessions stream stdout/stderr live, hide the control FD (`security-probe fds`), support `--export` and `--eval-mode end` (`fresh` with hidden tests) as well as `--eval-mode each --eval-sandbox same`, and clean up sockets/cgroups/storage on stop |
 
 The table splits some grouped cases to explain individual assertions.
 Networking uses documentation addresses and a host-local listener; it needs no

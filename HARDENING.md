@@ -64,6 +64,14 @@ entrypoint dispatch and Landlock `EXECUTE` rights (removing `EXECUTE` from `/`
 and writable paths while permitting only the allowlisted binaries and ELF
 dynamic linkers `ld-*.so*`).
 
+In persistent session mode (`wisp session` / `wisp start`), PID 1 retains its
+internal `O_CLOEXEC` control socket on descriptor 3 across hardening and closes
+all descriptors above 2 (`close_range(3, MAX, 0)`) in every forked command
+child before `exec`, so sandboxed commands never see the control channel. After
+each command exits or times out, PID 1 sends `kill(-1, SIGKILL)` inside the PID
+namespace and reaps all descendants so zero background processes survive
+between commands.
+
 Only the four provided device files receive separate write permissions. The
 policy never grants creation of character/block devices or driver-specific
 device ioctls. Landlock ABI 5 or newer is mandatory; the ruleset handles all

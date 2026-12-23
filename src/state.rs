@@ -290,8 +290,40 @@ impl RunRecord {
     }
 }
 
+pub fn sessions_dir(explicit: Option<&Path>, create: bool) -> Result<PathBuf, String> {
+    let Some((state_path, _fd)) = open_state_dir(explicit, create)? else {
+        let fallback = match explicit {
+            Some(p) => p.to_path_buf(),
+            None => default_state_dir(),
+        };
+        return Ok(fallback.join("sessions"));
+    };
+    let dir = state_path.join("sessions");
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "cannot create sessions directory {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+        let fd = sys::openat_fd(
+            None,
+            dir.as_os_str(),
+            sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|e| format!("cannot open sessions directory {}: {e}", dir.display()))?;
+        verify_state_dir_fd(fd.as_fd(), &dir)?;
+    }
+    Ok(dir)
+}
+
 pub fn recover(state_dir: Option<&Path>) -> Result<RecoveryReport, String> {
-    let Some((_, dir_fd)) = open_state_dir(state_dir, false)? else {
+    let Some((state_path, dir_fd)) = open_state_dir(state_dir, false)? else {
         return Ok(RecoveryReport::default());
     };
     let mut entries = Vec::new();
@@ -396,6 +428,20 @@ pub fn recover(state_dir: Option<&Path>) -> Result<RecoveryReport, String> {
             continue;
         }
         report.recovered += 1;
+    }
+
+    // Prune stale detached-session sockets whose supervisor is no longer listening.
+    let sess_dir = state_path.join("sessions");
+    if let Ok(read_dir) = fs::read_dir(&sess_dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+                continue;
+            }
+            if std::os::unix::net::UnixStream::connect(&path).is_err() {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
     Ok(report)
 }

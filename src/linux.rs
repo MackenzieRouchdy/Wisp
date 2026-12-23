@@ -108,6 +108,8 @@ pub const SO_ERROR: c_int = 4;
 pub const SCM_RIGHTS: c_int = 1;
 pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 pub const EINPROGRESS: c_int = 115;
+pub const SIGKILL: c_int = 9;
+pub const ECHILD: c_int = 10;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: c_int = 0o40000;
 #[cfg(target_arch = "x86_64")]
@@ -126,6 +128,10 @@ unsafe extern "C" {
     pub fn getegid() -> u32;
     pub fn fork() -> c_int;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    pub fn kill(pid: c_int, sig: c_int) -> c_int;
+    pub fn setsid() -> c_int;
+    pub fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+    pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub fn _exit(status: c_int) -> !;
     fn mount(source: *const c_char, target: *const c_char, kind: *const c_char,
         flags: c_ulong, data: *const c_void) -> c_int;

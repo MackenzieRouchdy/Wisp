@@ -637,6 +637,144 @@ def run_checks(binary, base, parent):
             )
             passed('--readonly bind mounts and --allow-cmd supervisor + Landlock EXECUTE enforcement')
 
+            # Persistent `wisp session` (stdin/stdout JSON) with --eval-mode each (--eval-sandbox fresh),
+            # --allow-cmd, --readonly, stray process reaping, and per-command timeout survival.
+            eval_dir = Path(temporary) / 'eval-fixtures'
+            eval_dir.mkdir()
+            hidden_script = eval_dir / 'grade.sh'
+            hidden_script.write_text('#!/bin/sh\ntest "$(cat /workspace/answer.txt 2>/dev/null)" = "42" && echo GRADE_PASS\n')
+            hidden_script.chmod(0o755)
+            pub_file = eval_dir / 'public.txt'
+            pub_file.write_text('public-seed')
+            sess_report = eval_dir / 'session-report.json'
+
+            sess_input = '\n'.join([
+                json.dumps({'cmd': ['/bin/sh', '-c', 'printf 10 > /workspace/answer.txt; sleep 30 &']}),
+                json.dumps({'cmd': ['/bin/sh', '-c', 'cat /workspace/answer.txt; ! sh -c "echo x > /workspace/public.txt" 2>/dev/null; printf 42 > /workspace/answer.txt']}),
+                json.dumps({'cmd': ['/bin/echo', 'blocked-cmd']}),
+                json.dumps({'cmd': ['/bin/sh', '-c', 'sleep 5'], 'timeout_ms': 150}),
+                json.dumps({'cmd': ['/bin/sh', '-c', 'cat /workspace/answer.txt']}),
+                json.dumps({'op': 'close'}),
+            ]) + '\n'
+            p = suite.execute(
+                [str(binary), 'session', '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--workdir', '/workspace', '--allow-cmd', '/bin/sh',
+                 '--input', f'{pub_file}:/workspace/public.txt',
+                 '--readonly', '/workspace/public.txt',
+                 '--eval-cmd', '/bin/sh', '--eval-arg', '/tests/grade.sh',
+                 '--eval-mode', 'each', '--eval-sandbox', 'fresh',
+                 '--eval-input', f'{hidden_script}:/tests/grade.sh',
+                 '--report', str(sess_report)],
+                input=sess_input, capture_output=True, text=True, timeout=15,
+            )
+            assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+            lines = [json.loads(line) for line in p.stdout.strip().splitlines()]
+            assert len(lines) == 6, lines
+            # Cmd 1: wrote 10, eval failed (1 != 42).
+            assert lines[0]['exit_code'] == 0 and lines[0]['eval']['exit_code'] == 1, lines[0]
+            # Cmd 2: saw 10, wrote 42, fresh hidden evaluator passed!
+            assert lines[1]['exit_code'] == 0 and lines[1]['stdout'] == '10', lines[1]
+            assert lines[1]['eval']['exit_code'] == 0 and 'GRADE_PASS' in lines[1]['eval']['stdout'], lines[1]
+            # Cmd 3: denied by --allow-cmd.
+            assert lines[2]['status'] == 'denied' and lines[2]['exit_code'] == 126, lines[2]
+            # Cmd 4: per-command timeout without killing session.
+            assert lines[3]['status'] == 'timeout' and lines[3]['exit_code'] == 124, lines[3]
+            # Cmd 5: session survived timeout and still holds state!
+            assert lines[4]['exit_code'] == 0 and lines[4]['stdout'] == '42' and lines[4]['eval']['exit_code'] == 0, lines[4]
+            # Final summary & report audit log.
+            sdoc = json.loads(sess_report.read_text())
+            assert sdoc['status'] == 'exited' and len(sdoc['commands']) == 5, sdoc
+            assert not suite.groups() and not suite.storage()
+            assert not list(state_dir.glob('*.state'))
+            passed('interactive wisp session with state persistence, per-command timeout, stray reaping, --allow-cmd, and --eval-mode each (fresh)')
+
+            # Detached `wisp start` / `wisp exec` / `wisp stop` with --eval-mode end (fresh + export)
+            # and --eval-mode each (--eval-sandbox same).
+            det_export = eval_dir / 'detached-answer.txt'
+            det_report = eval_dir / 'detached-report.json'
+            p = suite.execute(
+                [str(binary), 'start', '--id', 'bench-det', '--rootfs', str(rootfs),
+                 '--cgroup-parent', str(parent), '--state-dir', str(state_dir),
+                 '--memory', '32MiB', '--pids', '16', '--idle-timeout-ms', '30000',
+                 '--export', f'/workspace/answer.txt:{det_export}',
+                 '--eval-cmd', '/bin/sh', '--eval-arg', '/tests/grade.sh',
+                 '--eval-mode', 'end', '--eval-sandbox', 'fresh',
+                 '--eval-input', f'{hidden_script}:/tests/grade.sh',
+                 '--report', str(det_report)],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert p.returncode == 0 and 'id=bench-det ' in p.stdout, (p.returncode, p.stdout, p.stderr)
+            try:
+                p1 = subprocess.run(
+                    [str(binary), 'exec', 'bench-det', '--state-dir', str(state_dir), '--',
+                     '/bin/sh', '-c', 'printf 42 > /workspace/answer.txt; echo live-out'],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert p1.returncode == 0 and p1.stdout == 'live-out\n', (p1.returncode, p1.stdout, p1.stderr)
+                p2 = subprocess.run(
+                    [str(binary), 'exec', 'bench-det', '--state-dir', str(state_dir),
+                     '--workdir', '/workspace', '--env', 'TAG=ok', '--json', '--',
+                     '/bin/sh', '-c', 'printf "%s:%s" "$(cat answer.txt)" "$TAG"'],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
+                e2 = json.loads(p2.stdout.strip())
+                assert e2['stdout'] == '42:ok' and e2['eval'] is None, e2
+                # Verify session control FD is NOT leaked to commands inside detached sessions.
+                p3 = subprocess.run(
+                    [str(binary), 'exec', 'bench-det', '--state-dir', str(state_dir), '--',
+                     '/bin/security-probe', 'fds'],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert p3.returncode == 0, (p3.returncode, p3.stdout, p3.stderr)
+            finally:
+                pstop = subprocess.run(
+                    [str(binary), 'stop', 'bench-det', '--state-dir', str(state_dir), '--json'],
+                    capture_output=True, text=True, timeout=10,
+                )
+            assert pstop.returncode == 0, (pstop.returncode, pstop.stdout, pstop.stderr)
+            stop_doc = json.loads(pstop.stdout.strip())
+            assert stop_doc['eval']['exit_code'] == 0 and 'GRADE_PASS' in stop_doc['eval']['stdout'], stop_doc
+            assert det_export.read_text() == '42'
+            det_rep_doc = json.loads(det_report.read_text())
+            assert len(det_rep_doc['commands']) == 3 and det_rep_doc['eval']['exit_code'] == 0, det_rep_doc
+
+            # Same-sandbox evaluator (`--eval-mode each --eval-sandbox same`).
+            p = suite.execute(
+                [str(binary), 'start', '--id', 'bench-same', '--rootfs', str(rootfs),
+                 '--cgroup-parent', str(parent), '--state-dir', str(state_dir),
+                 '--memory', '32MiB', '--pids', '16',
+                 '--eval-cmd', '/bin/sh', '--eval-arg', '-c',
+                 '--eval-arg', 'test "$(cat /workspace/val.txt 2>/dev/null)" = "ok" && echo SAME_OK',
+                 '--eval-mode', 'each', '--eval-sandbox', 'same'],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+            try:
+                pe1 = subprocess.run(
+                    [str(binary), 'exec', 'bench-same', '--state-dir', str(state_dir), '--json', '--',
+                     '/bin/sh', '-c', 'printf no > /workspace/val.txt'],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert json.loads(pe1.stdout.strip())['eval']['exit_code'] == 1, pe1.stdout
+                pe2 = subprocess.run(
+                    [str(binary), 'exec', 'bench-same', '--state-dir', str(state_dir), '--json', '--',
+                     '/bin/sh', '-c', 'printf ok > /workspace/val.txt'],
+                    capture_output=True, text=True, timeout=8,
+                )
+                e_same = json.loads(pe2.stdout.strip())
+                assert e_same['eval']['exit_code'] == 0 and 'SAME_OK' in e_same['eval']['stdout'], e_same
+            finally:
+                pstop2 = subprocess.run(
+                    [str(binary), 'stop', 'bench-same', '--state-dir', str(state_dir)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                assert pstop2.returncode == 0, (pstop2.returncode, pstop2.stderr)
+            assert not suite.groups() and not suite.storage()
+            assert not list(state_dir.glob('*.state'))
+            passed('detached wisp start/exec/stop with live streaming, hidden FD isolation, export, --eval-mode end (fresh), and --eval-mode each (same)')
+
 
 def main():
     if sys.flags.optimize:

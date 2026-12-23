@@ -31,13 +31,19 @@ There are no published performance comparisons yet.
 - Configurable `--workdir`, repeatable explicit `--env KEY=VALUE` (host env is
   never inherited), and machine-readable JSON run summaries via `--stats-json`
   or `--report PATH` (including OOM, timeout, signal, cgroup counters, network
-  totals, export totals, and evaluator results).
+  totals, export totals, session command audit logs, and evaluator results).
+- Multi-command persistent sessions via a locked-down PID 1 runner:
+  interactive JSON-lines `wisp session` (stdin/stdout) and detached
+  `wisp start` / `wisp exec` / `wisp stop` (private `0600` UNIX socket with
+  `--idle-timeout-ms` and `wisp --recover` cleanup), with per-command
+  timeouts, stray-descendant reaping, and session command audit logs.
 - Optional `--readonly PATH` kernel-enforced read-only bind mounts inside
   writable directories (e.g. `/workspace/tests`) and `--allow-cmd PATH`
   supervisor + Landlock `EXECUTE` restriction.
 - Built-in evaluator hooks (`--eval-cmd`, `--eval-mode end|each`,
   `--eval-sandbox fresh|same`, `--eval-input`, `--eval-path`) to run grading
-  in a fresh `--net deny` sandbox with hidden tests.
+  either once at session end or directly after every command, optionally in a
+  fresh `--net deny` sandbox with hidden tests.
 - One-command security checks with disposable fixtures and JSON reports.
 - A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
   results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
@@ -162,14 +168,16 @@ unless `--net-allow-private` is passed).
 
 ## Status and limits
 
-The current suite passes **39 unit tests and 23 grouped real-kernel cases** on
+The current suite passes **41 unit tests and 25 grouped real-kernel cases** on
 ARM64 Linux. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
 bytes and inodes), selected forbidden syscalls, path restrictions, `--readonly`
-bind mounts, `--allow-cmd` Landlock `EXECUTE` enforcement, host
-file/proc visibility, workdir/env/JSON reporting, input staging, bounded
-artifact export and symlink-escape rejection, deny-mode and host-mediated proxy
-networking, interruption, and crash recovery. Full coverage is documented
-rather than implied by the case count.
+bind mounts, `--allow-cmd` Landlock `EXECUTE` enforcement, host file/proc
+visibility, workdir/env/JSON reporting, input staging, bounded artifact export
+and symlink-escape rejection, deny-mode and host-mediated proxy networking,
+interactive `wisp session` and detached `wisp start`/`exec`/`stop` sessions
+with `--eval-mode each|end` (`fresh` and `same` sandboxes), interruption, and
+crash recovery. Full coverage is documented rather than implied by the case
+count.
 
 Wisp does not protect against Linux kernel vulnerabilities. It has not received
 an independent security review. The syscall profile is a denylist; Landlock

@@ -174,7 +174,11 @@ fn verify_capabilities(last: u32) -> Result<(), String> {
     Ok(())
 }
 
-pub fn apply(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String> {
+pub fn apply(
+    writable: &[PathBuf],
+    allow_exec: &[PathBuf],
+    keep_control_fd: Option<i32>,
+) -> Result<(), String> {
     // Nothing except stdin/stdout/stderr may retain a handle into the host.
     for fd in 0..3 {
         if let Ok(metadata) = fs::metadata(format!("/proc/self/fd/{fd}")) {
@@ -183,7 +187,12 @@ pub fn apply(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String>
             }
         }
     }
-    sys::checked(unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 3_u32, u32::MAX, 0_u32) },
+    let first_close = match keep_control_fd {
+        Some(3) => 4_u32,
+        None => 3_u32,
+        Some(other) => return Err(format!("internal session control descriptor on unexpected fd {other}")),
+    };
+    sys::checked(unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, first_close, u32::MAX, 0_u32) },
         "close inherited descriptors (close_range required)")?;
     let last: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
         .map_err(|e| format!("read supported capabilities: {e}"))?.trim().parse()
