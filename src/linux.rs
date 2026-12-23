@@ -43,6 +43,17 @@ pub const SYS_UNSHARE: c_long = 97;
 pub const SYS_UNSHARE: c_long = 272;
 
 #[cfg(target_arch = "aarch64")]
+pub const SYS_RENAMEAT2: c_long = 276;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RENAMEAT2: c_long = 316;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_IOCTL: c_long = 29;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_IOCTL: c_long = 16;
+const RENAME_NOREPLACE: c_long = 1;
+const FICLONE: c_long = 0x4004_9409;
+
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SOCKET: u32 = 198;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_SOCKET: u32 = 41;
@@ -376,6 +387,64 @@ pub fn fhas_xattr(fd: BorrowedFd<'_>, name: &str) -> io::Result<bool> {
             Some(61) | Some(95) => Ok(false), // ENODATA, EOPNOTSUPP/ENOTSUP
             _ => Err(err),
         }
+    }
+}
+
+/// Read the value of extended attribute `name` on `fd`, or `None` if unset or
+/// unsupported. Values larger than 256 bytes are reported as an error.
+pub fn fxattr_value(fd: BorrowedFd<'_>, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let name_c = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "xattr name contains a NUL byte"))?;
+    let mut buf = [0_u8; 256];
+    let res = unsafe { fgetxattr(fd.as_raw_fd(), name_c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if res >= 0 {
+        return Ok(Some(buf[..res as usize].to_vec()));
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(61) | Some(95) => Ok(None), // ENODATA, EOPNOTSUPP/ENOTSUP
+        _ => Err(err),
+    }
+}
+
+/// `renameat2(..., RENAME_NOREPLACE)`: fails with EEXIST instead of replacing.
+pub fn rename_noreplace(
+    old_dir: BorrowedFd<'_>,
+    old: &OsStr,
+    new_dir: BorrowedFd<'_>,
+    new: &OsStr,
+) -> io::Result<()> {
+    let old_c = CString::new(old.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let new_c = CString::new(new.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let res = unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            old_dir.as_raw_fd() as c_long,
+            old_c.as_ptr(),
+            new_dir.as_raw_fd() as c_long,
+            new_c.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if res < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Share `src`'s data blocks with `dst` (reflink). Fails on filesystems without
+/// reflink support; callers fall back to copying.
+pub fn ficlone(dst: BorrowedFd<'_>, src: BorrowedFd<'_>) -> io::Result<()> {
+    let res = unsafe {
+        syscall(SYS_IOCTL, dst.as_raw_fd() as c_long, FICLONE, src.as_raw_fd() as c_long)
+    };
+    if res < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

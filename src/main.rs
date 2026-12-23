@@ -3,11 +3,13 @@ mod cgroup;
 mod cli;
 mod child;
 mod eval;
+mod fsops;
 mod hardening;
 mod linux;
 mod network;
 mod proxy;
 mod report;
+mod rootfs_export;
 mod session;
 mod signals;
 mod state;
@@ -100,6 +102,20 @@ fn run(config: Config) -> Result<ExitStatus, String> {
         .as_deref()
         .map(|path| report::validate_path(path, &rootfs, &config.inputs, &prepared_exports))
         .transpose()?;
+    let rootfs_dest = config
+        .export_rootfs
+        .as_deref()
+        .map(|dest| {
+            rootfs_export::validate_destination(
+                dest,
+                &rootfs,
+                &config.inputs,
+                &prepared_exports,
+                config.report.as_deref(),
+            )
+        })
+        .transpose()?;
+    let mut rootfs_export_stats: Option<rootfs_export::RootfsExportStats> = None;
     let want_stats = config.stats || config.stats_json || prepared_report.is_some();
     let run_id = generate_run_id()?;
     let mut interrupted_signal: Option<i32> = None;
@@ -147,7 +163,8 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 return Ok(ExitStatus::from_raw((128 + signal) << 8));
             }
             let export_upper =
-                !config.check && (!prepared_exports.is_empty() || config.eval.is_some());
+                !config.check
+                    && (!prepared_exports.is_empty() || config.eval.is_some() || rootfs_dest.is_some());
             let net_proxy = config.network.is_proxy();
             let spec = child::Spec {
                 rootfs: &rootfs,
@@ -292,34 +309,49 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 && !prepared_exports.is_empty()
                 && interrupted_signal.is_none()
             {
-                match (&result, upper_fd) {
-                    (Ok(status), Some(fd)) => {
-                        let res = artifacts::export_all(
-                            &prepared_exports,
-                            fd.as_fd(),
-                            &rootfs,
-                            inputs_dir.as_deref(),
-                            &config.export_limits,
-                            !status.success(),
-                        );
-                        drop(fd);
-                        match res {
-                            Ok(counts) => {
-                                export_stats = counts;
-                                Ok(())
-                            }
-                            Err(err) => Err(err),
-                        }
-                    }
+                match (&result, upper_fd.as_ref()) {
+                    (Ok(status), Some(fd)) => artifacts::export_all(
+                        &prepared_exports,
+                        fd.as_fd(),
+                        &rootfs,
+                        inputs_dir.as_deref(),
+                        &config.export_limits,
+                        !status.success(),
+                    )
+                    .map(|counts| export_stats = counts),
                     (Ok(status), None) if status.success() => {
                         Err("overlay upper directory unavailable for export".into())
                     }
                     _ => Ok(()),
                 }
             } else {
-                drop(upper_fd);
                 Ok(())
             };
+            // A derived rootfs is only written after a successful command, so a
+            // failed or timed-out setup never produces a base for later runs.
+            let rootfs_result = match (&rootfs_dest, &result) {
+                (Some(dest), Ok(status))
+                    if export_result.is_ok() && interrupted_signal.is_none() && status.success() =>
+                {
+                    match upper_fd.as_ref() {
+                        Some(fd) => rootfs_export::build(
+                            dest,
+                            &rootfs,
+                            inputs_dir.as_deref(),
+                            Some(fd.as_fd()),
+                            &config.rootfs_limits,
+                        )
+                        .map(|stats| rootfs_export_stats = Some(stats)),
+                        None => Err("overlay upper directory unavailable for --export-rootfs".into()),
+                    }
+                }
+                (Some(_), Ok(_)) => {
+                    eprintln!("wisp: --export-rootfs skipped: the command did not exit successfully");
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            drop(upper_fd);
             directory.cleanup()?;
             if let Some(stats_res) = stats_res {
                 let parsed = stats_res?;
@@ -328,6 +360,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 }
             }
             export_result?;
+            rootfs_result?;
             let status = result?;
             if config.check && status.success() {
                 eprintln!("wisp: preflight checks passed");
@@ -381,6 +414,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             error: error_msg,
             cgroup: collected_stats.as_ref(),
             exports: export_stats,
+            rootfs_export: rootfs_export_stats.as_ref(),
             network_mode,
             network: network_stats,
             commands: None,

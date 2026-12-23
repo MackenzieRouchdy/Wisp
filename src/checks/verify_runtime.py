@@ -777,6 +777,65 @@ def run_checks(binary, base, parent):
             assert json.loads(merge_report.read_text())['eval'] is not None
             passed('fresh-eval staging never follows input symlinks onto the host')
 
+            # --export-rootfs writes base + changes as a new rootfs that boots on its own.
+            derived = Path(temporary) / 'derived-rootfs'
+            derived_report = Path(temporary) / 'derived-report.json'
+            rootfs_canary = Path(temporary) / 'rootfs-canary'
+            rootfs_canary.mkdir()
+            p = invoke(['/bin/sh', '-ec', f'''
+                    printf derived > /etc/derived-marker
+                    rm /etc/motd
+                    rm -rf /etc/apk/keys
+                    mkdir /etc/apk/keys
+                    printf k > /etc/apk/keys/only
+                    mkfifo /tmp/planted-fifo
+                    printf s > /usr/local/bin/suid-tool
+                    chmod 4755 /usr/local/bin/suid-tool
+                    ln -s /etc/passwd /workspace/abs-link
+                    ln -s {rootfs_canary} /workspace/host-link
+                '''],
+                flags=['--writable', '/', '--export-rootfs', str(derived), '--report', str(derived_report)],
+                timeout_ms=8000)
+            assert 'dropped fifo /tmp/planted-fifo' in p.stderr, p.stderr
+            doc = json.loads(derived_report.read_text())['rootfs_export']
+            assert doc['path'] == str(derived) and doc['entries'] > 0, doc
+            assert doc['dropped'] == {'count': 1, 'paths': [{'type': 'fifo', 'path': '/tmp/planted-fifo'}]}, doc
+            assert (derived / 'etc/derived-marker').read_text() == 'derived'
+            assert not (derived / 'etc/motd').exists() and (rootfs / 'etc/motd').exists()
+            assert sorted(os.listdir(derived / 'etc/apk/keys')) == ['only']
+            assert not os.path.lexists(derived / 'tmp/planted-fifo')
+            assert (derived / 'usr/local/bin/suid-tool').stat().st_mode & 0o7777 == 0o755
+            assert os.readlink(derived / 'workspace/abs-link') == '/etc/passwd'
+            assert os.readlink(derived / 'workspace/host-link') == str(rootfs_canary)
+            assert list(rootfs_canary.iterdir()) == []
+            assert not [n for n in os.listdir(temporary) if 'wisp-partial' in n]
+            assert snapshot(rootfs) == baseline, 'base rootfs changed'
+            # The derived rootfs boots as --rootfs and shows the setup's changes.
+            p = suite.execute(
+                [str(binary), '--rootfs', str(derived), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--', '/bin/sh', '-ec', 'cat /etc/derived-marker; test ! -e /etc/motd; ls /etc/apk/keys'],
+                capture_output=True, text=True, timeout=8)
+            assert p.returncode == 0 and p.stdout == 'derivedonly\n', (p.returncode, p.stdout, p.stderr)
+            # A failed setup writes nothing.
+            failed = Path(temporary) / 'derived-failed'
+            p = invoke(['/bin/sh', '-c', 'printf x > /workspace/f; exit 3'], expected=3,
+                       flags=['--export-rootfs', str(failed)])
+            assert not failed.exists() and '--export-rootfs skipped' in p.stderr, p.stderr
+            # Sessions export at close.
+            sess_derived = Path(temporary) / 'derived-session'
+            p = suite.execute(
+                [str(binary), 'session', '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--export-rootfs', str(sess_derived)],
+                input=json.dumps({'cmd': ['/bin/sh', '-c', 'printf s > /workspace/from-session']}) + '\n'
+                + json.dumps({'op': 'close'}) + '\n',
+                capture_output=True, text=True, timeout=30)
+            assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+            assert (sess_derived / 'workspace/from-session').read_text() == 's'
+            assert not suite.groups() and not suite.storage()
+            passed('--export-rootfs builds a sanitized, bootable rootfs and writes nothing on failure')
+
             # Detached `wisp start` / `wisp exec` / `wisp stop` with --eval-mode end (fresh + export)
             # and --eval-mode each (--eval-sandbox same).
             det_export = eval_dir / 'detached-answer.txt'
