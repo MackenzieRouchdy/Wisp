@@ -72,7 +72,7 @@ sequenceDiagram
     Child->>Child: Close extra inherited file descriptors
     Child->>Child: Set no_new_privs and drop capabilities
     Child->>Child: Apply Landlock and seccomp restrictions
-    Child->>Child: exec the command (same child process)
+    Child->>Child: PID 1 forks and execs the command,<br/>then reaps as a trusted init
     Note over Parent: Wait for exit and enforce timeout
     Note over Child: Runs isolated until exit or termination
     Child-->>Parent: Exit status or termination
@@ -86,8 +86,8 @@ sequenceDiagram
 The helper joins the cgroup before calling `unshare(2)`, so resource limits
 cover setup as well as the command. The helper creates all namespaces and writes
 the UID/GID maps directly in Rust, then forks PID 1 (without spawning an
-external `unshare` binary or re-execing Wisp). `exec` replaces PID 1's program;
-it preserves the same process and restrictions. All processes share the host
+external `unshare` binary or re-execing Wisp). PID 1 forks the command, which
+inherits every restriction, and stays behind as a trusted init. All processes share the host
 Linux kernel.
 
 ## Build and check

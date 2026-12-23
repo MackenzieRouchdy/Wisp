@@ -125,8 +125,8 @@ removes their backing directories without following directory symlinks. It
 checks for leaks after individual cases. SIGKILL recovery is an explicit test
 step, not a claim that a killed process can execute cleanup. Seccomp blocks
 `PR_SET_PDEATHSIG` changes after setup, and preflight requires the setup child to
-retain SIGKILL parent-death protection. Descendants cannot disable the namespace
-init's death protection through that interface. The kernel must
+retain SIGKILL parent-death protection. The namespace init is Wisp's own PID 1,
+which never execs, so descendants cannot disable its death protection. The kernel must
 confirm emptiness before storage is removed. If processes remain unkillable or
 permissions prevent cleanup, the run fails and artifacts may remain for manual
 inspection. Killing the entire test runner/service with SIGKILL or crashing the

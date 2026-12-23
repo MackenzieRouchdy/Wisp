@@ -358,6 +358,23 @@ pub fn run_pid1_loop(
     base_env: &[EnvVar],
     proxy_port: Option<u16>,
 ) -> Result<(), String> {
+    // PID 1 still holds the supervisor's stdin/stdout/stderr. Commands must
+    // never reach them (for example through /proc/1/fd), or they could read
+    // session requests or forge result lines, so point them at /dev/null.
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|e| format!("open /dev/null for session PID 1: {e}"))?;
+    for fd in 0..3 {
+        if unsafe { sys::dup2(null.as_raw_fd(), fd) } < 0 {
+            return Err(format!(
+                "detach session PID 1 from host stdio: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    drop(null);
     // Signal readiness to the host supervisor after all hardening succeeded.
     write_all_fd(session_sock.as_raw_fd(), b"R")
         .map_err(|e| format!("signal session PID 1 ready: {e}"))?;

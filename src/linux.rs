@@ -73,6 +73,9 @@ pub const COMMON_DENIED: &[u32] = &[
 ];
 
 pub const AT_FDCWD: c_int = -100;
+pub const AT_REMOVEDIR: c_int = 0x200;
+pub const PR_SET_DUMPABLE: c_int = 4;
+pub const PR_GET_DUMPABLE: c_int = 3;
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
 pub const O_RDWR: c_int = 2;
@@ -395,6 +398,16 @@ pub fn unlinkat_fd(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     let name_c = CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     if unsafe { unlinkat(dir.as_raw_fd(), name_c.as_ptr(), 0) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn rmdirat_fd(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    if unsafe { unlinkat(dir.as_raw_fd(), name_c.as_ptr(), AT_REMOVEDIR) } < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

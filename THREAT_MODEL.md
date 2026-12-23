@@ -59,7 +59,10 @@ file descriptors are closed.
   are not comprehensively bounded.
 - Catchable interruption (INT/TERM/HUP) uses parent cleanup. If the parent is
   SIGKILLed, its helper's parent-death chain stops descendants on the tested host;
-  the setup child verifies that protection and seccomp prevents changing it.
+  the setup child verifies that protection, and PID 1 stays a trusted init that
+  never execs, so the workload cannot remove it. The helper runs in its own
+  session, so the workload cannot signal the supervisor or caller through a
+  shared process group.
   Each supervisor writes an `O_CLOEXEC`, `flock`-locked state record in a
   private `0700` state directory before creating backing storage or cgroups, so
   `wisp --recover` can reclaim orphaned cgroups and backing directories once the

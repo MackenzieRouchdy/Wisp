@@ -208,6 +208,13 @@ fn run_helper(
     {
         unsafe { sys::_exit(125) };
     }
+    // Leave the caller's session and process group so nothing inside the
+    // sandbox can signal the supervisor or caller with kill(0, ...) or
+    // PRIO_PGRP, or reach the caller's controlling terminal. Fail closed.
+    if unsafe { sys::setsid() } < 0 {
+        eprintln!("wisp: create new session for helper: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    }
     signals::reset_defaults();
     // Join the configured cgroup BEFORE unsharing namespaces or allocating mounts.
     if write_byte(cgroup_procs.as_raw_fd(), b'0').is_err() {
@@ -279,6 +286,19 @@ fn run_helper(
             unsafe { sys::_exit(125) };
         }
         drop(go_r);
+        // Give the sandbox its own session too, so kill(0, ...) or PRIO_PGRP
+        // from inside reaches only sandbox processes, never the helper.
+        if unsafe { sys::setsid() } < 0 {
+            eprintln!("wisp: create new session for PID 1: {}", io::Error::last_os_error());
+            unsafe { sys::_exit(125) };
+        }
+        // PID 1 is a fork of the supervisor and never execs, so its argv and
+        // environment memory still hold the caller's. Wipe them before any
+        // workload can read /proc/1/cmdline or /proc/1/environ.
+        if let Err(error) = scrub_inherited_args_and_env() {
+            eprintln!("wisp: {error}");
+            unsafe { sys::_exit(125) };
+        }
         match setup_and_exec(spec, upper_child, proxy_child, session_child) {
             Ok(()) => unsafe { sys::_exit(0) },
             Err(error) => {
@@ -309,6 +329,90 @@ fn run_helper(
         }
         _ => unsafe { sys::_exit(125) },
     }
+}
+
+/// Zero the argv and environment strings that PID 1 inherited from the host
+/// supervisor. The kernel serves `/proc/PID/cmdline` and `/proc/PID/environ`
+/// straight from this memory, so clearing Rust's copies is not enough.
+fn scrub_inherited_args_and_env() -> Result<(), String> {
+    let stat = fs::read_to_string("/proc/self/stat")
+        .map_err(|e| format!("read PID 1 stat to scrub inherited argv: {e}"))?;
+    let rest = stat
+        .rfind(')')
+        .map(|i| &stat[i + 1..])
+        .ok_or("malformed /proc/self/stat")?;
+    // Fields after the comm start at field 3; arg_start is field 48.
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let field = |n: usize| -> Result<usize, String> {
+        fields
+            .get(n - 3)
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| format!("missing /proc/self/stat field {n}"))
+    };
+    let regions = [(field(48)?, field(49)?), (field(50)?, field(51)?)];
+    for (start, end) in regions {
+        if start == 0 || end < start || end - start > 64 * 1024 * 1024 {
+            return Err("unexpected argv/environment layout; refusing to start".into());
+        }
+        // SAFETY: [start, end) is this process's own initial argv/envp string
+        // area on the writable stack, as reported by the kernel. Rust owns
+        // copies of everything it parsed from it.
+        unsafe { std::ptr::write_bytes(start as *mut u8, 0, end - start) };
+    }
+    Ok(())
+}
+
+/// Make PID 1 non-dumpable so same-UID processes in the sandbox fail the
+/// ptrace access check for `/proc/1/{environ,fd,exe,mem,...}`. Workloads
+/// regain their own dumpability on exec; PID 1 never execs.
+fn lock_down_pid1() -> Result<(), String> {
+    sys::prctl_checked(sys::PR_SET_DUMPABLE, 0, "make sandbox PID 1 non-dumpable")?;
+    if sys::prctl_checked(sys::PR_GET_DUMPABLE, 0, "verify sandbox PID 1 is non-dumpable")? != 0 {
+        return Err("sandbox PID 1 is still dumpable".into());
+    }
+    Ok(())
+}
+
+/// Stay as a trusted init: fork the workload, reap everything, and exit with
+/// the workload's status once it ends. PID 1 keeps its SIGKILL parent-death
+/// signal because it never execs or starts threads, so supervisor death always
+/// tears the namespace down, whatever the workload does to its own state.
+fn run_trusted_init(mut cmd: Command, program: &OsString) -> ! {
+    let child = unsafe { sys::fork() };
+    if child < 0 {
+        eprintln!("wisp: fork workload: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    }
+    if child == 0 {
+        let error = cmd.exec();
+        // Match shell conventions without treating a missing workload as a
+        // setup failure. Exit directly via _exit so parent cleanup never runs.
+        eprintln!("wisp: cannot execute {program:?}: {error}");
+        unsafe { sys::_exit(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }) };
+    }
+    // Reap every child until the workload itself ends; orphans reparent here.
+    let code = loop {
+        let mut raw: i32 = 0;
+        let pid = unsafe { sys::waitpid(-1, &mut raw, 0) };
+        if pid < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break 125;
+        }
+        if pid == child {
+            let status = ExitStatus::from_raw(raw);
+            break status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+        }
+    };
+    // Same end as when the workload itself was PID 1: nothing outlives it.
+    unsafe {
+        let _ = sys::kill(-1, sys::SIGKILL);
+    }
+    while let Ok(Some(_)) = sys::waitpid_checked(-1, 0) {}
+    unsafe { sys::_exit(code) };
 }
 
 fn write_id_maps(uid: u32, gid: u32) -> Result<(), String> {
@@ -565,6 +669,7 @@ fn setup_and_exec(
             &format!("enter workdir {}", spec.workdir.display()),
         )?;
     }
+    lock_down_pid1()?;
     if let Some(sock) = session_sock {
         return session::run_pid1_loop(sock, spec.workdir, spec.env, proxy_port);
     }
@@ -592,9 +697,5 @@ fn setup_and_exec(
     for entry in spec.env {
         cmd.env(&entry.key, &entry.value);
     }
-    let error = cmd.exec();
-    // Match shell conventions without treating a missing workload as a setup
-    // failure. Exit directly via _exit so parent cleanup never runs.
-    eprintln!("wisp: cannot execute {:?}: {error}", spec.command[0]);
-    unsafe { sys::_exit(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }) };
+    run_trusted_init(cmd, &spec.command[0]);
 }
