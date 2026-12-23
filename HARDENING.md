@@ -55,6 +55,15 @@ throughout the rootfs view and deliberately broadens the policy; it still does
 not mutate the original base layer. Landlock rules resolve filesystem objects,
 so a symlink under `/workspace` cannot grant write access to `/etc`.
 
+Use repeatable `--readonly /absolute/sandbox/path` options to protect specific
+files or subdirectories inside writable directories (for example
+`/workspace/tests`) with self-bind read-only mounts (`MS_BIND | MS_REMOUNT | MS_RDONLY`),
+verified against `/proc/self/mountinfo` before capabilities are dropped. Use
+repeatable `--allow-cmd /absolute/sandbox/path` options to restrict both
+entrypoint dispatch and Landlock `EXECUTE` rights (removing `EXECUTE` from `/`
+and writable paths while permitting only the allowlisted binaries and ELF
+dynamic linkers `ld-*.so*`).
+
 Only the four provided device files receive separate write permissions. The
 policy never grants creation of character/block devices or driver-specific
 device ioctls. Landlock ABI 5 or newer is mandatory; the ruleset handles all

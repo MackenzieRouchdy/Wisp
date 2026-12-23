@@ -593,6 +593,50 @@ def run_checks(binary, base, parent):
             assert not list(state_dir.glob('*.state'))
             passed('SIGKILL stops descendants; wisp --recover reclaims orphans while leaving live runs intact')
 
+            # --readonly mounts inside writable /workspace and --allow-cmd Landlock EXECUTE.
+            ro_dir = Path(temporary) / 'readonly-test'
+            (ro_dir / 'tests').mkdir(parents=True)
+            (ro_dir / 'tests/check.txt').write_text('immutable-test')
+            (ro_dir / 'locked.txt').write_text('immutable-file')
+            invoke(
+                ['/bin/sh', '-ec', '''
+                    test "$(cat /workspace/tests/check.txt)" = immutable-test
+                    test "$(cat /workspace/locked.txt)" = immutable-file
+                    ! sh -c 'echo hack > /workspace/tests/check.txt' 2>/dev/null
+                    ! sh -c 'touch /workspace/tests/new' 2>/dev/null
+                    ! rm -f /workspace/tests/check.txt 2>/dev/null
+                    ! sh -c 'echo hack > /workspace/locked.txt' 2>/dev/null
+                    ! rm -f /workspace/locked.txt 2>/dev/null
+                    printf ok > /workspace/editable.txt
+                    test "$(cat /workspace/editable.txt)" = ok
+                '''],
+                flags=[
+                    '--input', f'{ro_dir / "tests"}:/workspace/tests',
+                    '--input', f'{ro_dir / "locked.txt"}:/workspace/locked.txt',
+                    '--readonly', '/workspace/tests',
+                    '--readonly', '/workspace/locked.txt',
+                ],
+            )
+            # --allow-cmd blocks unauthorized entrypoints at CLI and other binaries/scripts via Landlock EXECUTE.
+            p = invoke(['/bin/echo', 'allowed-ok'], flags=['--allow-cmd', '/bin/echo'])
+            assert p.stdout.strip() == 'allowed-ok', p.stdout
+            p = suite.execute(
+                [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--allow-cmd', '/bin/echo', '--', '/bin/sh', '-c', 'echo nope'],
+                capture_output=True, text=True, timeout=8,
+            )
+            assert p.returncode == 2 and 'not permitted by --allow-cmd' in p.stderr, (p.returncode, p.stderr)
+            invoke(
+                ['/bin/sh', '-ec', '''
+                    printf '#!/bin/sh\necho evil\n' > /workspace/evil.sh
+                    chmod 700 /workspace/evil.sh
+                    ! /workspace/evil.sh 2>/dev/null
+                    ! /bin/resource-probe pids 2>/dev/null
+                '''],
+                flags=['--allow-cmd', '/bin/sh'],
+            )
+            passed('--readonly bind mounts and --allow-cmd supervisor + Landlock EXECUTE enforcement')
+
 
 def main():
     if sys.flags.optimize:

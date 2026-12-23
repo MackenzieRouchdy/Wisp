@@ -32,6 +32,9 @@ There are no published performance comparisons yet.
   never inherited), and machine-readable JSON run summaries via `--stats-json`
   or `--report PATH` (including OOM, timeout, signal, cgroup counters, network
   totals, and export totals).
+- Optional `--readonly PATH` kernel-enforced read-only bind mounts inside
+  writable directories (e.g. `/workspace/tests`) and `--allow-cmd PATH`
+  supervisor + Landlock `EXECUTE` restriction.
 - One-command security checks with disposable fixtures and JSON reports.
 - A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
   results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
@@ -156,9 +159,10 @@ unless `--net-allow-private` is passed).
 
 ## Status and limits
 
-The current suite passes **38 unit tests and 22 grouped real-kernel cases** on
+The current suite passes **39 unit tests and 23 grouped real-kernel cases** on
 ARM64 Linux. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
-bytes and inodes), selected forbidden syscalls, path restrictions, host
+bytes and inodes), selected forbidden syscalls, path restrictions, `--readonly`
+bind mounts, `--allow-cmd` Landlock `EXECUTE` enforcement, host
 file/proc visibility, workdir/env/JSON reporting, input staging, bounded
 artifact export and symlink-escape rejection, deny-mode and host-mediated proxy
 networking, interruption, and crash recovery. Full coverage is documented

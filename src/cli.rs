@@ -21,6 +21,8 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --cpu-percent PERCENT    CPU quota; 100 = one CPU (default: 100)\n\
   --timeout-ms MS          Wall-clock limit including setup (default: 30000)\n\
   --writable PATH          Add a writable directory (repeatable; default: /tmp, /workspace)\n\
+  --readonly PATH          Protect a sandbox file/directory read-only via bind mount (repeatable)\n\
+  --allow-cmd PATH         Restrict executable entrypoints and Landlock EXECUTE (repeatable)\n\
   --workdir PATH           Initial working directory inside sandbox (default: /)\n\
   --env KEY=VALUE          Set a sandbox environment variable (repeatable; host env is never inherited)\n\
   --input HOST:SANDBOX     Stage a host file/directory into the sandbox overlay (repeatable)\n\
@@ -108,6 +110,8 @@ pub struct Config {
     pub workdir: PathBuf,
     pub env: Vec<EnvVar>,
     pub writable: Vec<PathBuf>,
+    pub readonly: Vec<PathBuf>,
+    pub allow_cmd: Vec<PathBuf>,
     pub inputs: Vec<Transfer>,
     pub exports: Vec<Transfer>,
     pub export_limits: ExportLimits,
@@ -157,7 +161,10 @@ fn split_pair(value: &OsString, flag: &str, syntax: &str) -> Result<(PathBuf, Pa
     ))
 }
 
-fn normalize_sandbox_path(path: &Path, flag: &str) -> Result<PathBuf, String> {
+pub fn normalize_sandbox_path(path: &Path, flag: &str) -> Result<PathBuf, String> {
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(format!("{flag} path contains a NUL byte"));
+    }
     if !path.is_absolute() {
         return Err(format!("{flag} sandbox path must be absolute"));
     }
@@ -207,6 +214,27 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
+pub fn check_allowed_command(cmd0: &OsString, allow_cmd: &[PathBuf]) -> Result<(), String> {
+    if allow_cmd.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(cmd0);
+    let normalized = normalize_sandbox_path(path, "command").map_err(|_| {
+        format!(
+            "command {:?} is not allowed (must be an absolute allowlisted path)",
+            cmd0
+        )
+    })?;
+    if allow_cmd.iter().any(|allowed| allowed == &normalized) {
+        Ok(())
+    } else {
+        Err(format!(
+            "command {} is not permitted by --allow-cmd policy",
+            normalized.display()
+        ))
+    }
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|arg| arg == "--help" || arg == "-h") {
@@ -228,6 +256,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut saw_double_dash = false;
     let mut command = Vec::new();
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/workspace")];
+    let mut readonly: Vec<PathBuf> = Vec::new();
+    let mut allow_cmd: Vec<PathBuf> = Vec::new();
     let mut inputs: Vec<Transfer> = Vec::new();
     let mut exports: Vec<Transfer> = Vec::new();
     let mut net_mode: Option<String> = None;
@@ -239,7 +269,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     while let Some(flag) = args.next() {
         if flag == "--" { saw_double_dash = true; command.extend(args); break; }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
-        if !matches!(flag, "--writable" | "--input" | "--export" | "--env" | "--net-allow") && !seen.insert(flag.to_owned()) {
+        if !matches!(
+            flag,
+            "--writable" | "--readonly" | "--allow-cmd" | "--input" | "--export" | "--env" | "--net-allow"
+        ) && !seen.insert(flag.to_owned()) {
             return Err(format!("duplicate option {flag}"));
         }
         match flag {
@@ -250,7 +283,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             "--net-allow-private" => net_allow_private = true,
             "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--disk" |
             "--disk-inodes" | "--pids" | "--cpu-percent" | "--timeout-ms" | "--writable" |
-            "--workdir" | "--env" | "--report" |
+            "--readonly" | "--allow-cmd" | "--workdir" | "--env" | "--report" |
             "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" |
             "--net-allow" | "--max-net-bytes" | "--max-net-conns" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
@@ -275,6 +308,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                             return Err("--writable must be an absolute sandbox path without ..".into());
                         }
                         writable.push(path);
+                    }
+                    "--readonly" => {
+                        let normalized = normalize_sandbox_path(&PathBuf::from(value), flag)?;
+                        if !readonly.contains(&normalized) {
+                            readonly.push(normalized);
+                        }
+                    }
+                    "--allow-cmd" => {
+                        let normalized = normalize_sandbox_path(&PathBuf::from(value), flag)?;
+                        if !allow_cmd.contains(&normalized) {
+                            allow_cmd.push(normalized);
+                        }
                     }
                     "--workdir" => {
                         if value.as_bytes().contains(&0) {
@@ -355,6 +400,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             || max_net_bytes.is_some()
             || max_net_conns.is_some()
             || net_mode.is_some()
+            || !readonly.is_empty()
+            || !allow_cmd.is_empty()
             || writable.len() > 2
             || seen.iter().any(|f| f != "--recover" && f != "--state-dir");
         if disallowed {
@@ -398,6 +445,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     if !check && command.first().is_none_or(|arg| arg.is_empty()) {
         return Err("missing command after --".into());
     }
+    if !check {
+        check_allowed_command(&command[0], &allow_cmd)?;
+    }
     Ok(Action::Run(Box::new(Config {
         rootfs,
         command,
@@ -411,6 +461,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         workdir,
         env: env_vars,
         writable,
+        readonly,
+        allow_cmd,
         inputs,
         exports,
         export_limits,
@@ -649,6 +701,45 @@ mod tests {
             vec!["--recover", "--report", "/tmp/a.json"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_readonly_and_allow_cmd_options() {
+        let cfg = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--readonly",
+            "/workspace/tests",
+            "--allow-cmd",
+            "/bin/echo",
+            "--",
+            "/bin/echo",
+            "ok",
+        ]);
+        assert_eq!(cfg.readonly, vec![PathBuf::from("/workspace/tests")]);
+        assert_eq!(cfg.allow_cmd, vec![PathBuf::from("/bin/echo")]);
+
+        assert!(parse(&[
+            "--rootfs",
+            "/base",
+            "--allow-cmd",
+            "/bin/echo",
+            "--",
+            "/bin/sh",
+            "-c",
+            "id"
+        ])
+        .is_err());
+
+        for bad in [
+            vec!["--rootfs", "/base", "--readonly", "/", "--check"],
+            vec!["--rootfs", "/base", "--readonly", "/proc/1", "--check"],
+            vec!["--rootfs", "/base", "--allow-cmd", "relative", "--check"],
+            vec!["--recover", "--readonly", "/workspace/tests"],
+            vec!["--recover", "--allow-cmd", "/bin/echo"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
 }

@@ -33,6 +33,8 @@ pub struct Spec<'a> {
     pub workdir: &'a Path,
     pub env: &'a [EnvVar],
     pub writable: &'a [PathBuf],
+    pub readonly: &'a [PathBuf],
+    pub allow_exec: &'a [PathBuf],
     pub check: bool,
     pub command: &'a [OsString],
 }
@@ -290,6 +292,47 @@ fn write_id_maps(uid: u32, gid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_readonly_mounts(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        let meta = fs::symlink_metadata(path).map_err(|e| {
+            format!("--readonly path {} does not exist inside sandbox: {e}", path.display())
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "--readonly path {} must not be a symlink",
+                path.display()
+            ));
+        }
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(format!(
+                "--readonly path {} must be a regular file or directory",
+                path.display()
+            ));
+        }
+        sys::mount_fs(Some(path.as_os_str()), path, None, 4096, None)?;
+        sys::make_bind_readonly(path)?;
+        // Fail closed: confirm the kernel reports the mountpoint as read-only.
+        let mounts = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("verify readonly mount {}: {e}", path.display()))?;
+        let target = path.to_str().ok_or("--readonly path must be UTF-8")?;
+        let is_ro = mounts
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                (fields.get(4) == Some(&target)).then(|| fields[5])
+            })
+            .last()
+            .is_some_and(|opts| opts.split(',').any(|o| o == "ro"));
+        if !is_ro {
+            return Err(format!(
+                "--readonly mount {} failed read-only verification",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn setup_and_exec(
     spec: &Spec<'_>,
     upper_sock: Option<OwnedFd>,
@@ -463,7 +506,9 @@ fn setup_and_exec(
         "write mounted /dev/null",
     )?;
 
-    hardening::apply(spec.writable)?;
+    apply_readonly_mounts(spec.readonly)?;
+
+    hardening::apply(spec.writable, spec.allow_exec)?;
     let verify_mode = if proxy_port.is_some() {
         VerifyMode::ProxyLoopbackUp
     } else {

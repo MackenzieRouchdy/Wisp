@@ -157,6 +157,8 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 workdir: &config.workdir,
                 env: &config.env,
                 writable: &config.writable,
+                readonly: &config.readonly,
+                allow_exec: &config.allow_cmd,
                 check: config.check,
                 command: &config.command,
             };

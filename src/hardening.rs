@@ -2,9 +2,12 @@ use crate::linux as sys;
 use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, mem::size_of,
     os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::{FileTypeExt, OpenOptionsExt}}, path::{Path, PathBuf}};
 
-const READ: u64 = (1 << 0) | (1 << 2) | (1 << 3);
+const EXEC_ONLY: u64 = 1 << 0;
+const READ_NO_EXEC: u64 = (1 << 2) | (1 << 3);
+const READ: u64 = EXEC_ONLY | READ_NO_EXEC;
 const HANDLED: u64 = (1 << 16) - 1; // All filesystem rights through ABI 5.
 const WRITE_DIR: u64 = HANDLED & !((1 << 6) | (1 << 11) | (1 << 15));
+const WRITE_DIR_NO_EXEC: u64 = WRITE_DIR & !EXEC_ONLY;
 const WRITE_DEVICE: u64 = (1 << 1) | (1 << 2) | (1 << 14);
 const SECUREBITS: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128;
 
@@ -82,7 +85,7 @@ fn landlock_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> Result<(), Stri
     Ok(())
 }
 
-fn apply_landlock(writable: &[PathBuf]) -> Result<(), String> {
+fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String> {
     let abi = sys::checked(unsafe {
         sys::syscall(sys::SYS_LANDLOCK_CREATE, std::ptr::null::<u8>(), 0_usize, 1_u32)
     }, "query required Landlock support")?;
@@ -92,12 +95,44 @@ fn apply_landlock(writable: &[PathBuf]) -> Result<(), String> {
         sys::syscall(sys::SYS_LANDLOCK_CREATE, &mask, size_of::<u64>(), 0_u32)
     }, "create Landlock filesystem ruleset")?;
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    landlock_rule(&ruleset, Path::new("/"), READ)?;
+    let restrict_exec = !allow_exec.is_empty();
+    landlock_rule(&ruleset, Path::new("/"), if restrict_exec { READ_NO_EXEC } else { READ })?;
     for path in writable {
         if !fs::metadata(path).is_ok_and(|m| m.is_dir()) {
             return Err(format!("writable path {} must exist and be a directory", path.display()));
         }
-        landlock_rule(&ruleset, path, WRITE_DIR)?;
+        landlock_rule(
+            &ruleset,
+            path,
+            if restrict_exec { WRITE_DIR_NO_EXEC } else { WRITE_DIR },
+        )?;
+    }
+    if restrict_exec {
+        for path in allow_exec {
+            if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                return Err(format!(
+                    "allowed command {} must exist and be a regular file",
+                    path.display()
+                ));
+            }
+            landlock_rule(&ruleset, path, EXEC_ONLY)?;
+        }
+        // Permit ELF dynamic linkers (e.g. ld-musl-*.so.1, ld-linux-*.so.2) so
+        // allowlisted dynamically linked binaries can start without granting
+        // EXECUTE to arbitrary binaries in /bin, /usr/bin, or writable dirs.
+        for lib_dir in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+            let Ok(entries) = fs::read_dir(lib_dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if s.starts_with("ld-") && s.contains(".so") {
+                    let path = entry.path();
+                    if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                        landlock_rule(&ruleset, &path, EXEC_ONLY)?;
+                    }
+                }
+            }
+        }
     }
     for device in ["null", "zero", "random", "urandom"] {
         landlock_rule(&ruleset, &Path::new("/dev").join(device), WRITE_DEVICE)?;
@@ -139,7 +174,7 @@ fn verify_capabilities(last: u32) -> Result<(), String> {
     Ok(())
 }
 
-pub fn apply(writable: &[PathBuf]) -> Result<(), String> {
+pub fn apply(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String> {
     // Nothing except stdin/stdout/stderr may retain a handle into the host.
     for fd in 0..3 {
         if let Ok(metadata) = fs::metadata(format!("/proc/self/fd/{fd}")) {
@@ -160,7 +195,7 @@ pub fn apply(writable: &[PathBuf]) -> Result<(), String> {
     }
     drop_capabilities(last)?;
     verify_capabilities(last)?;
-    apply_landlock(writable)?;
+    apply_landlock(writable, allow_exec)?;
     apply_seccomp()?;
     let mut parent_death_signal = 0_i32;
     sys::checked(unsafe {
