@@ -495,6 +495,10 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
+        Ok(Action::Version) => {
+            println!("wisp {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         Ok(Action::Recover { state_dir }) => {
             return match state::recover(state_dir.as_deref()) {
                 Ok(report) => {
@@ -601,6 +605,14 @@ mod tests {
     fn help_does_not_require_a_rootfs() {
         for flag in ["--help", "-h"] {
             assert_eq!(parse_args([OsString::from(flag)]).unwrap(), Action::Help);
+        }
+    }
+
+    #[test]
+    fn version_stands_alone() {
+        for flag in ["--version", "-V"] {
+            assert_eq!(parse_args([OsString::from(flag)]).unwrap(), Action::Version);
+            assert!(parse_args([OsString::from(flag), OsString::from("--json")]).is_err());
         }
     }
 

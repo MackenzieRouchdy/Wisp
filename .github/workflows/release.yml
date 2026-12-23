@@ -1,0 +1,160 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build static Linux binaries for x86-64 and
+# ARM64, run the kernel security suite against the exact binaries being
+# shipped, and open a draft GitHub release with the archives, their reports
+# and SHA256SUMS. Review the draft, then publish it by hand.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: 1.100.1
+  ALPINE_VERSION: 3.25.1
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+            alpine_sha256: b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+            alpine_sha256: ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag matches Cargo.toml and CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$version]' section"
+            exit 1
+          fi
+      - name: Install Rust
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET" --no-self-update
+          rustup default "$RUST_VERSION"
+      - name: Unit tests
+        run: cargo test --locked --bin wisp
+      # Static musl binaries run on any Linux distribution. rust-lld ships with
+      # the toolchain, so no C cross toolchain is needed.
+      - name: Build static binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          file "target/$TARGET/release/wisp" | tee /dev/stderr | grep -q 'statically linked'
+      - name: Fetch pinned Alpine rootfs
+        env:
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.alpine_sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/alpine.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/$ARCH/alpine-minirootfs-$ALPINE_VERSION-$ARCH.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/alpine"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/alpine"
+      - name: Enable user namespaces and the user systemd manager
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      # The report records the SHA-256 of the binary it tested, which is the
+      # binary in the archive below.
+      - name: Security suite against the release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 src/checks/security.py --rootfs "$RUNNER_TEMP/alpine" \
+            --binary "target/$TARGET/release/wisp" --report "$RUNNER_TEMP/security-report.json"
+      - name: Package
+        env:
+          TAG: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="wisp-$TAG-$ARCH-linux"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/wisp" README.md CHANGELOG.md SECURITY.md THREAT_MODEL.md \
+            LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+            -C dist -czf "dist/$name.tar.gz" "$name"
+          cp "$RUNNER_TEMP/security-report.json" "dist/$name.security-report.json"
+          rm -r "dist/$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub release
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums and release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          version="${TAG#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          # Tags such as v0.2.0-rc1 are pre-releases; plain versions become "latest".
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Wisp $TAG" --notes-file notes.md "${flags[@]}"
