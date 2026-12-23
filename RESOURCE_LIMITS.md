@@ -19,6 +19,7 @@ cargo run -- --rootfs /path/to/alpine \
 | `--cpu-percent` | `100` | CPU quota: 100 is one CPU; 50 is half a CPU |
 | `--timeout-ms` | `30000` | Elapsed time, including setup; expiry kills the whole cgroup |
 | `--cgroup-parent` | Current cgroup | Delegated directory where a per-run child cgroup is created |
+| `--state-dir` | `$XDG_RUNTIME_DIR/wisp` or `/tmp/wisp-state-$UID` | Private `0700` directory storing `flock`-locked crash-recovery records |
 | `--writable` | `/tmp`, `/workspace` | Grant additional writable sandbox directories (repeatable) |
 | `--input` | None | Stage a host file or directory into the overlay (`HOST:SANDBOX`, repeatable) |
 | `--export` | None | Copy sandbox overlay artifacts out after exit or timeout (`SANDBOX:HOST`, repeatable) |
@@ -26,6 +27,7 @@ cargo run -- --rootfs /path/to/alpine \
 | `--max-export-files` | `4096` | Total entries (files, directories, symlinks) allowed across all `--export` destinations |
 | `--net` | `deny` | Require a fresh disconnected network namespace; only deny is supported |
 | `--stats` | Off | Print memory peak, memory/PID events, and CPU counters to stderr |
+| `--recover` | Off | Reclaim orphaned cgroups and backing storage from crashed/`SIGKILL`ed runs |
 
 Memory and swap accept integer bytes or the case-sensitive suffixes `KiB`,
 `MiB`, and `GiB`. Use page-aligned memory values such as whole MiB: the runtime
@@ -73,8 +75,10 @@ The parent itself is not subject to the per-sandbox limits.
 Cleanup runs on completion, timeout, handled setup errors, and SIGINT/SIGTERM/
 SIGHUP interruption. Interruptions return 128 plus the signal number. SIGKILL
 cannot execute cleanup: the helper parent-death chain stops descendants on the
-tested host, while backing files/cgroups require external recovery. If process
-termination cannot be confirmed, backing storage is retained rather than deleted.
+tested host, and `wisp --recover [--state-dir PATH]` uses `flock`-locked state
+records to kill/verify empty cgroups and remove leftover backing storage without
+touching live runs. If process termination cannot be confirmed, backing storage
+and the state record are retained rather than deleted.
 See `SECURITY_TESTS.md` and `THREAT_MODEL.md`.
 
 ## Delegation on a systemd user session

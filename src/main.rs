@@ -6,16 +6,13 @@ mod hardening;
 mod linux;
 mod network;
 mod signals;
+mod state;
 
-use cli::{Config, USAGE, parse_args};
+use cli::{Action, Config, USAGE, parse_args};
 use std::{
-    env,
-    fs, io,
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        process::ExitStatusExt,
-    },
-    path::{Path, PathBuf},
+    env, fs,
+    os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
+    path::PathBuf,
     process::{Command, ExitCode, ExitStatus},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,14 +22,16 @@ use std::{
 // namespace to disappear before removing the overlay's backing directories.
 struct RunDirectory(PathBuf, bool);
 
+fn generate_run_id() -> Result<String, String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| format!("cannot generate run directory name: {err}"))?
+        .as_nanos();
+    Ok(format!("wisp-{}-{nonce}", std::process::id()))
+}
+
 impl RunDirectory {
-    fn create() -> Result<Self, String> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|err| format!("cannot generate run directory name: {err}"))?
-            .as_nanos();
-        // Use /tmp so the overlay option paths contain no commas or colons.
-        let path = PathBuf::from(format!("/tmp/wisp-{}-{nonce}", std::process::id()));
+    fn create_at(path: PathBuf) -> Result<Self, String> {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -45,24 +44,14 @@ impl RunDirectory {
         Ok(directory)
     }
 
-    fn cleanup(&self) -> Result<(), String> {
-        Self::restore_directory_access(&self.0)
-            .and_then(|()| fs::remove_dir_all(&self.0))
-            .map_err(|err| format!("cannot remove run directory {}: {err}", self.0.display()))
+    #[cfg(test)]
+    fn create() -> Result<Self, String> {
+        // Use /tmp so the overlay option paths contain no commas or colons.
+        Self::create_at(PathBuf::from("/tmp").join(generate_run_id()?))
     }
 
-    fn restore_directory_access(path: &Path) -> io::Result<()> {
-        // Overlayfs creates work/work with mode 000. Commands can also create
-        // inaccessible upper directories. Repair only directories in this run's
-        // backing storage, after the child exits, without following symlinks.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                Self::restore_directory_access(&entry.path())?;
-            }
-        }
-        Ok(())
+    fn cleanup(&self) -> Result<(), String> {
+        state::restore_and_remove_run_dir(&self.0)
     }
 }
 
@@ -94,112 +83,135 @@ fn run(config: Config) -> Result<ExitStatus, String> {
     }
 
     let prepared_exports = artifacts::validate_exports(&config.exports, &config.inputs, &rootfs)?;
+    let cgroup_parent = cgroup::resolve_parent(config.cgroup_parent.as_deref())?;
+    let run_id = generate_run_id()?;
+    // Use /tmp so the overlay option paths contain no commas or colons.
+    let run_dir = PathBuf::from("/tmp").join(&run_id);
+    let cgroup_path = cgroup_parent.join(&run_id);
+    // Record and flock state BEFORE creating the run directory or cgroup so any
+    // SIGKILL or crash after this point can be recovered by `wisp --recover`.
+    let record = state::RunRecord::create(
+        config.state_dir.as_deref(),
+        &run_id,
+        &run_dir,
+        &cgroup_path,
+    )?;
 
-    let mut directory = RunDirectory::create()?;
-    artifacts::stage_inputs(
-        &config.inputs,
-        &directory.0.join("upper"),
-        &rootfs,
-        &config.writable,
-    )?;
-    let group = cgroup::Cgroup::create(
-        config.cgroup_parent.as_deref(),
-        directory.0.file_name().unwrap().to_str().unwrap(),
-        &config.limits,
-    )?;
-    let mut command = Command::new("unshare");
-    command
-        .args([
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--propagation",
-            "private",
-            "--pid",
-            "--fork",
-            "--kill-child=KILL",
-            "--ipc",
-            "--uts",
-            "--net",
-            "--",
-        ])
-        .arg(env::current_exe().map_err(|e| format!("resolve wisp executable: {e}"))?)
-        .arg("--sandbox-child")
-        .arg(&rootfs)
-        .arg(&directory.0)
-        .arg(network::namespace_id()?)
-        .arg(config.writable.len().to_string())
-        .args(&config.writable)
-        .arg(if config.check { "check" } else { "run" })
-        .arg("--")
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LANG", "C")
-        .args(config.command);
-    group.attach_before_exec(&mut command)?;
-    let deadline = Instant::now() + config.limits.timeout;
-    // Stdio remains inherited. The child joins the configured cgroup in
-    // pre_exec; spawn cannot return success before that assignment succeeds.
-    if let Some(signal) = signals.pending() {
-        return Ok(ExitStatus::from_raw((128 + signal) << 8));
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("cannot assign child to cgroup or start unshare: {err}"))?;
-    directory.1 = false;
-    let mut interrupted = false;
-    let result = (|| -> Result<ExitStatus, String> {
-        loop {
-            if let Some(signal) = signals.pending() {
-                interrupted = true;
-                group.kill()?;
-                child.wait().map_err(|e| format!("cannot reap interrupted child: {e}"))?;
-                eprintln!("wisp: interrupted by signal {signal}");
-                return Ok(ExitStatus::from_raw((128 + signal) << 8));
-            }
-            if let Some(status) = child.try_wait().map_err(|e| format!("cannot wait for child: {e}"))? {
-                return Ok(status);
-            }
-            if Instant::now() >= deadline {
-                group.kill()?;
-                child.wait().map_err(|e| format!("cannot reap timed-out child: {e}"))?;
-                eprintln!("wisp: wall-clock timeout exceeded");
-                return Ok(ExitStatus::from_raw(124 << 8));
-            }
-            thread::sleep(Duration::from_millis(5));
+    let outcome = (|| -> Result<ExitStatus, String> {
+        let mut directory = RunDirectory::create_at(run_dir.clone())?;
+        artifacts::stage_inputs(
+            &config.inputs,
+            &directory.0.join("upper"),
+            &rootfs,
+            &config.writable,
+        )?;
+        let group = cgroup::Cgroup::create_in(&cgroup_parent, &run_id, &config.limits)?;
+        let mut command = Command::new("unshare");
+        command
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+                "--pid",
+                "--fork",
+                "--kill-child=KILL",
+                "--ipc",
+                "--uts",
+                "--net",
+                "--",
+            ])
+            .arg(env::current_exe().map_err(|e| format!("resolve wisp executable: {e}"))?)
+            .arg("--sandbox-child")
+            .arg(&rootfs)
+            .arg(&directory.0)
+            .arg(network::namespace_id()?)
+            .arg(config.writable.len().to_string())
+            .args(&config.writable)
+            .arg(if config.check { "check" } else { "run" })
+            .arg("--")
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LANG", "C")
+            .args(config.command);
+        group.attach_before_exec(&mut command)?;
+        let deadline = Instant::now() + config.limits.timeout;
+        // Stdio remains inherited. The child joins the configured cgroup in
+        // pre_exec; spawn cannot return success before that assignment succeeds.
+        if let Some(signal) = signals.pending() {
+            group.cleanup()?;
+            directory.cleanup()?;
+            return Ok(ExitStatus::from_raw((128 + signal) << 8));
         }
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("cannot assign child to cgroup or start unshare: {err}"))?;
+        directory.1 = false;
+        let mut interrupted = false;
+        let result = (|| -> Result<ExitStatus, String> {
+            loop {
+                if let Some(signal) = signals.pending() {
+                    interrupted = true;
+                    group.kill()?;
+                    child.wait().map_err(|e| format!("cannot reap interrupted child: {e}"))?;
+                    eprintln!("wisp: interrupted by signal {signal}");
+                    return Ok(ExitStatus::from_raw((128 + signal) << 8));
+                }
+                if let Some(status) = child.try_wait().map_err(|e| format!("cannot wait for child: {e}"))? {
+                    return Ok(status);
+                }
+                if Instant::now() >= deadline {
+                    group.kill()?;
+                    child.wait().map_err(|e| format!("cannot reap timed-out child: {e}"))?;
+                    eprintln!("wisp: wall-clock timeout exceeded");
+                    return Ok(ExitStatus::from_raw(124 << 8));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        })();
+        // Kill remaining descendants and verify the cgroup is empty before reading
+        // exported artifacts or removing backing files.
+        group.stop()?;
+        directory.1 = true;
+        let stats = if config.stats { Some(group.stats()) } else { None };
+        group.cleanup()?;
+        let _ = child.wait();
+        let export_result = if !config.check && !interrupted && !prepared_exports.is_empty() {
+            match &result {
+                Ok(status) => artifacts::export_all(
+                    &prepared_exports,
+                    &directory.0.join("upper"),
+                    &rootfs,
+                    &config.export_limits,
+                    !status.success(),
+                ),
+                Err(_) => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        directory.cleanup()?;
+        if let Some(stats) = stats {
+            eprintln!("{}", stats?);
+        }
+        export_result?;
+        let status = result?;
+        if config.check && status.success() {
+            eprintln!("wisp: preflight checks passed");
+        }
+        Ok(status)
     })();
-    // Kill remaining descendants and verify the cgroup is empty before reading
-    // exported artifacts or removing backing files.
-    group.stop()?;
-    directory.1 = true;
-    let stats = if config.stats { Some(group.stats()) } else { None };
-    group.cleanup()?;
-    let _ = child.wait();
-    let export_result = if !config.check && !interrupted && !prepared_exports.is_empty() {
-        match &result {
-            Ok(status) => artifacts::export_all(
-                &prepared_exports,
-                &directory.0.join("upper"),
-                &rootfs,
-                &config.export_limits,
-                !status.success(),
-            ),
-            Err(_) => Ok(()),
+
+    // Remove the state record ONLY if both cgroup and backing storage are gone.
+    // If cleanup failed (e.g. unkillable tasks), retain the record for `wisp --recover`.
+    if !cgroup_path.exists() && !run_dir.exists() {
+        let remove_res = record.remove();
+        if outcome.is_ok() {
+            remove_res?;
         }
-    } else {
-        Ok(())
-    };
-    directory.cleanup()?;
-    if let Some(stats) = stats {
-        eprintln!("{}", stats?);
     }
-    export_result?;
-    let status = result?;
-    if config.check && status.success() {
-        eprintln!("wisp: preflight checks passed");
-    }
-    Ok(status)
+    outcome
 }
 
 fn main() -> ExitCode {
@@ -213,10 +225,29 @@ fn main() -> ExitCode {
         };
     }
     let config = match parse_args(env::args_os().skip(1)) {
-        Ok(Some(config)) => config,
-        Ok(None) => {
+        Ok(Action::Run(config)) => *config,
+        Ok(Action::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
+        }
+        Ok(Action::Recover { state_dir }) => {
+            return match state::recover(state_dir.as_deref()) {
+                Ok(report) => {
+                    println!(
+                        "recovered={} active={} failed={}",
+                        report.recovered, report.active, report.failed
+                    );
+                    if report.failed == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(125)
+                    }
+                }
+                Err(err) => {
+                    eprintln!("wisp: recover: {err}");
+                    ExitCode::from(125)
+                }
+            };
         }
         Err(err) => {
             eprintln!("wisp: {err}\n\n{USAGE}");
@@ -254,7 +285,9 @@ mod tests {
             "$(id); *",
             "--help",
         ];
-        let config = parse_args(args.map(OsString::from)).unwrap().unwrap();
+        let Action::Run(config) = parse_args(args.map(OsString::from)).unwrap() else {
+            panic!("expected Action::Run");
+        };
         assert_eq!(config.rootfs, PathBuf::from("/tmp/a rootfs"));
         assert_eq!(
             config.command,
@@ -266,7 +299,7 @@ mod tests {
     fn preserves_non_utf8_paths_and_arguments() {
         let path = OsString::from_vec(b"/tmp/rootfs-\xff".to_vec());
         let argument = OsString::from_vec(vec![0xff]);
-        let config = parse_args(vec![
+        let Action::Run(config) = parse_args(vec![
             "--rootfs".into(),
             path.clone(),
             "--".into(),
@@ -274,7 +307,9 @@ mod tests {
             argument.clone(),
         ])
         .unwrap()
-        .unwrap();
+        else {
+            panic!("expected Action::Run");
+        };
         assert_eq!(config.rootfs, PathBuf::from(path));
         assert_eq!(config.command[1], argument);
     }
@@ -300,13 +335,13 @@ mod tests {
     #[test]
     fn help_does_not_require_a_rootfs() {
         for flag in ["--help", "-h"] {
-            assert_eq!(parse_args([OsString::from(flag)]).unwrap(), None);
+            assert_eq!(parse_args([OsString::from(flag)]).unwrap(), Action::Help);
         }
     }
 
     #[test]
     fn cleanup_handles_restrictive_directories_without_following_symlinks() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let outside = RunDirectory::create().unwrap();
         let marker = outside.0.join("keep");

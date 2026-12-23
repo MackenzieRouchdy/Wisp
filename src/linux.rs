@@ -65,10 +65,13 @@ pub const COMMON_DENIED: &[u32] = &[
 pub const AT_FDCWD: c_int = -100;
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
+pub const O_RDWR: c_int = 2;
 pub const O_CREAT: c_int = 0o100;
 pub const O_EXCL: c_int = 0o200;
 pub const O_CLOEXEC: c_int = 0o2000000;
 pub const O_PATH: c_int = 0o10000000;
+pub const LOCK_EX: c_int = 2;
+pub const LOCK_NB: c_int = 4;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: c_int = 0o40000;
 #[cfg(target_arch = "x86_64")]
@@ -82,6 +85,7 @@ unsafe extern "C" {
     pub fn syscall(number: c_long, ...) -> c_long;
     pub fn prctl(option: c_int, ...) -> c_int;
     pub fn getpid() -> c_int;
+    pub fn geteuid() -> u32;
     fn mount(source: *const c_char, target: *const c_char, kind: *const c_char,
         flags: c_ulong, data: *const c_void) -> c_int;
     fn umount2(target: *const c_char, flags: c_int) -> c_int;
@@ -91,6 +95,8 @@ unsafe extern "C" {
     fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: u32) -> c_int;
     fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int;
     fn readlinkat(dirfd: c_int, pathname: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
+    fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
     fn fchmod(fd: c_int, mode: u32) -> c_int;
     fn chmod(pathname: *const c_char, mode: u32) -> c_int;
     fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
@@ -238,5 +244,30 @@ pub fn fhas_xattr(fd: BorrowedFd<'_>, name: &str) -> io::Result<bool> {
             Some(61) | Some(95) => Ok(false), // ENODATA, EOPNOTSUPP/ENOTSUP
             _ => Err(err),
         }
+    }
+}
+
+/// Try to acquire a non-blocking exclusive `flock`. Returns `Ok(true)` if
+/// acquired, `Ok(false)` if another live process holds the lock (`EWOULDBLOCK`).
+pub fn try_flock_exclusive(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    if unsafe { flock(fd.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+pub fn unlinkat_fd(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    if unsafe { unlinkat(dir.as_raw_fd(), name_c.as_ptr(), 0) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }

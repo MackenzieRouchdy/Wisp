@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 22 unit tests and 19 grouped kernel cases.
+A successful run currently reports 25 unit tests and 19 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -97,7 +97,7 @@ cargo test --bin wisp
 | Descendants | Four detached children that ignore termination signals disappear on normal PID-1 exit and group timeout |
 | Catchable interruption | SIGINT/SIGTERM/SIGHUP return 130/143/129, stop detached descendants and remove cgroup/storage |
 | Startup cancellation | SIGTERM after backing-directory creation cleans partially prepared state; exact interrupted instruction is scheduling dependent |
-| Uncatchable termination | SIGKILL stops descendants through the helper parent-death chain; external guardian explicitly recovers remaining cgroup/storage |
+| Uncatchable termination | SIGKILL stops descendants through the helper parent-death chain; `wisp --recover` reclaims the orphaned cgroup, backing storage, and state record while leaving a concurrent live sandbox in the same `--state-dir` untouched |
 
 The table splits some grouped cases to explain individual assertions.
 Networking uses documentation addresses and a host-local listener; it needs no

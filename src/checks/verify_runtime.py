@@ -63,11 +63,13 @@ def run_checks(binary, base, parent):
         subprocess.run(['cc', '-O2', str(Path(__file__).with_name('deny_feature.c')), '-o', str(failure_helper)], check=True)
         host_marker = Path(temporary) / 'host-only-marker'
         host_marker.write_text('host sentinel: must not be visible in the sandbox')
+        state_dir = Path(temporary) / 'wisp-state'
         baseline = snapshot(rootfs)
         with Suite(parent) as suite:
 
             def invoke(command=(), *, flags=(), expected=0, stdin=None, pass_fds=(), timeout_ms=2000):
                 args = [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                        '--state-dir', str(state_dir),
                         '--memory', '32MiB', '--pids', '16', '--cpu-percent', '25',
                         '--timeout-ms', str(timeout_ms), '--stats', *flags]
                 if command:
@@ -76,6 +78,8 @@ def run_checks(binary, base, parent):
                 assert p.returncode == expected, (args, p.returncode, p.stdout, p.stderr)
                 assert not suite.groups(), 'cgroup leaked'
                 assert not suite.storage(), 'overlay storage leaked'
+                if state_dir.exists():
+                    assert not list(state_dir.glob('*.state')), 'state record leaked'
                 return p
 
             invoke(flags=['--check'])
@@ -295,6 +299,7 @@ def run_checks(binary, base, parent):
 
             def begin_tree():
                 args = [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                        '--state-dir', str(state_dir),
                         '--memory', '32MiB', '--pids', '16', '--timeout-ms', '10000',
                         '--', '/bin/resource-probe', 'tree']
                 return suite.start(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -326,15 +331,35 @@ def run_checks(binary, base, parent):
 
             process = begin_tree()
             ready(process)
+            killed_pid = process.pid
             process.kill()
             stdout, stderr = process.communicate(timeout=5)
             assert process.returncode == -signal.SIGKILL
-            # Check containment BEFORE external recovery: this must pass without
-            # the test runner sending a kill to the sandbox cgroup.
+            # Check containment BEFORE recovery: descendants must stop on their
+            # own without any external kill sent to the sandbox cgroup.
             suite.wait_empty(suite.groups())
-            suite.recover()
+            assert list(state_dir.glob(f'wisp-{killed_pid}-*.state')), 'missing crash state record'
+            # Start a second live sandbox in the same state-dir and verify
+            # `wisp --recover` reclaims ONLY the SIGKILLed orphan.
+            live = suite.start([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                                '--state-dir', str(state_dir),
+                                '--memory', '32MiB', '--pids', '16', '--timeout-ms', '10000',
+                                '--', '/bin/sh', '-c', 'echo live-ready; IFS= read -r line; echo "got:$line"'],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            readable, _, _ = select.select([live.stdout], [], [], 3)
+            assert readable and live.stdout.readline().strip() == 'live-ready'
+            rec = subprocess.run([str(binary), '--recover', '--state-dir', str(state_dir)],
+                                 capture_output=True, text=True, timeout=8)
+            assert rec.returncode == 0, (rec.returncode, rec.stdout, rec.stderr)
+            assert rec.stdout.strip() == 'recovered=1 active=1 failed=0', (rec.stdout, rec.stderr)
+            assert not list(Path('/tmp').glob(f'wisp-{killed_pid}-*'))
+            assert not [g for g in suite.groups() if g.name.startswith(f'wisp-{killed_pid}-')]
+            # The live run must remain healthy and clean up its own record on exit.
+            live_out, live_err = live.communicate(input='ok\n', timeout=5)
+            assert live.returncode == 0 and live_out.strip() == 'got:ok', (live.returncode, live_out, live_err)
             assert not suite.groups() and not suite.storage()
-            passed('SIGKILL stops descendants; external guardian recovers backing files and cgroup')
+            assert not list(state_dir.glob('*.state'))
+            passed('SIGKILL stops descendants; wisp --recover reclaims orphans while leaving live runs intact')
 
 
 def main():

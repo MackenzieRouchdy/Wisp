@@ -18,8 +18,9 @@ There are no published performance comparisons yet.
 - Capability removal, locked privilege restoration, `no_new_privs`, seccomp BPF,
   and Landlock filesystem restrictions.
 - Default-deny networking, including checks for inherited socket access.
-- Cleanup on normal exit, timeout, INT/TERM/HUP, and tested descendant containment
-  after supervisor death. SIGKILL still requires external recovery of artifacts.
+- Cleanup on normal exit, timeout, INT/TERM/HUP, tested descendant containment
+  after supervisor death, and `wisp --recover` using `flock`-locked run records
+  to reclaim cgroups and backing storage left behind after `SIGKILL` or crashes.
 - One-command security checks with disposable fixtures and JSON reports.
 - A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
   results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
@@ -34,6 +35,7 @@ sequenceDiagram
     participant Child as Sandbox (Child Process)
 
     activate Parent
+    Parent->>Parent: Record flock-locked crash-recovery state
     Parent->>Parent: Prepare temporary overlay directories<br/>and stage optional --input files
     Parent->>Parent: Create cgroup v2 (CPU/RAM/PIDs)
     Parent->>Child: Spawn setup helper
@@ -53,7 +55,7 @@ sequenceDiagram
     deactivate Child
     Parent->>Parent: Kill remaining tasks<br/>and confirm cgroup empty
     Parent->>Parent: Export optional --export artifacts<br/>from overlay upper/ (bounded, O_NOFOLLOW)
-    Parent->>Parent: Read optional stats<br/>and remove cgroup and storage
+    Parent->>Parent: Read optional stats<br/>and remove cgroup, storage, and state record
     deactivate Parent
 ```
 
@@ -122,15 +124,18 @@ Writes are allowed under `/tmp` and `/workspace`. Use repeatable
 These grants refer to paths inside the sandbox, not host bind mounts.
 
 Replace the workload with `--check` to exercise setup and all required controls
-without executing a rootfs program. Network deny is the default and currently
-the only network mode.
+without executing a rootfs program. Run `wisp --recover [--state-dir PATH]` to
+reclaim orphaned cgroups and `/tmp/wisp-*` storage left behind if a supervisor
+was killed with `SIGKILL` or crashed; active runs hold an exclusive `flock` and
+are left untouched. Network deny is the default and currently the only network
+mode.
 
 ## Status and limits
 
-The current suite passes **22 unit tests and 19 grouped real-kernel cases** on
+The current suite passes **25 unit tests and 19 grouped real-kernel cases** on
 ARM64 Linux. It covers resource exhaustion, selected forbidden syscalls, path
 restrictions, host file/proc visibility, input staging, bounded artifact export
-and symlink-escape rejection, networking, interruption, and cleanup.
+and symlink-escape rejection, networking, interruption, and crash recovery.
 Full coverage is documented rather than implied by the case count.
 
 Wisp does not protect against Linux kernel vulnerabilities. It has not received
@@ -140,11 +145,11 @@ all kernel resource pressure, and the supervisor's own resources are not fully
 bounded. The base rootfs and caller configuration are trusted. Do not deploy it
 as a boundary for hostile multi-tenant workloads based on these tests alone.
 
-OCI image import/configuration, live workspace bind mounts, network
-allowlists, broad compatibility testing, and persistent crash recovery remain
-future work. The initial latency benchmark runner is available; broader runtime
-comparisons, memory/throughput measurements, and published performance results
-remain future work.
+OCI image import/configuration, live workspace bind mounts, disk quotas,
+network allowlists, and broad compatibility testing remain future work. The
+initial latency benchmark runner is available; broader runtime comparisons,
+memory/throughput measurements, and published performance results remain future
+work.
 
 ## Documentation
 

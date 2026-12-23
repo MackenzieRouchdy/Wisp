@@ -7,9 +7,11 @@ use std::{
 
 pub const USAGE: &str = "Usage: wisp --rootfs <directory> [options] -- <command> [arguments...]\n\
        wisp --rootfs <directory> [options] --check\n\
+       wisp --recover [--state-dir <directory>]\n\
 \n\
 Options (all limits are enforced; unavailable features are errors):\n\
   --cgroup-parent PATH     Delegated cgroup v2 directory (default: current cgroup)\n\
+  --state-dir PATH         Directory for crash-recovery run state (default: $XDG_RUNTIME_DIR/wisp or /tmp/wisp-state-$UID)\n\
   --memory BYTES           Memory limit; supports KiB, MiB, GiB (default: 512MiB)\n\
   --swap BYTES             Additional swap allowance (default: 0)\n\
   --pids COUNT             Maximum processes/threads, including setup (default: 128)\n\
@@ -23,6 +25,7 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --net deny              Isolate networking (default: deny; only supported mode)\n\
   --stats                  Print cgroup usage/events to stderr after exit\n\
   --check                  Exercise limits, filesystem, hardening, and network isolation\n\
+  --recover                Clean up orphaned cgroups and backing storage from crashed/SIGKILLed runs\n\
   -h, --help               Show this help\n\
 Each run uses a disposable overlay over a trusted base rootfs.\n\
 Requires Linux, rootless overlayfs, util-linux, and delegated cpu/memory/pids\n\
@@ -70,6 +73,7 @@ pub struct Config {
     pub rootfs: PathBuf,
     pub command: Vec<OsString>,
     pub cgroup_parent: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
     pub limits: Limits,
     pub check: bool,
     pub stats: bool,
@@ -77,6 +81,13 @@ pub struct Config {
     pub inputs: Vec<Transfer>,
     pub exports: Vec<Transfer>,
     pub export_limits: ExportLimits,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Help,
+    Recover { state_dir: Option<PathBuf> },
+    Run(Box<Config>),
 }
 
 fn number(value: &OsString, flag: &str, allow_zero: bool) -> Result<u64, String> {
@@ -147,33 +158,37 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
-pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, String> {
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|arg| arg == "--help" || arg == "-h") {
         args.next();
-        return if args.next().is_none() { Ok(None) } else { Err("--help must be used on its own".into()) };
+        return if args.next().is_none() { Ok(Action::Help) } else { Err("--help must be used on its own".into()) };
     }
     let mut rootfs = None;
     let mut cgroup_parent = None;
+    let mut state_dir = None;
     let mut limits = Limits::default();
     let mut export_limits = ExportLimits::default();
     let mut check = false;
+    let mut recover = false;
     let mut stats = false;
+    let mut saw_double_dash = false;
     let mut command = Vec::new();
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/workspace")];
     let mut inputs: Vec<Transfer> = Vec::new();
     let mut exports: Vec<Transfer> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
-        if flag == "--" { command.extend(args); break; }
+        if flag == "--" { saw_double_dash = true; command.extend(args); break; }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
         if !matches!(flag, "--writable" | "--input" | "--export") && !seen.insert(flag.to_owned()) {
             return Err(format!("duplicate option {flag}"));
         }
         match flag {
             "--check" => check = true,
+            "--recover" => recover = true,
             "--stats" => stats = true,
-            "--rootfs" | "--cgroup-parent" | "--memory" | "--swap" | "--pids" |
+            "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--pids" |
             "--cpu-percent" | "--timeout-ms" | "--writable" | "--input" | "--export" |
             "--max-export-bytes" | "--max-export-files" | "--net" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
@@ -211,6 +226,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Con
                     "--max-export-files" => export_limits.max_files = number(&value, flag, false)?,
                     "--rootfs" => rootfs = Some(PathBuf::from(value)),
                     "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
+                    "--state-dir" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--state-dir path contains a NUL byte".into());
+                        }
+                        state_dir = Some(PathBuf::from(value));
+                    }
                     "--memory" => limits.memory = bytes(&value, flag, false)?,
                     "--swap" => limits.swap = bytes(&value, flag, true)?,
                     "--pids" => limits.pids = number(&value, flag, false)?,
@@ -229,15 +250,31 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Con
             _ => return Err(format!("unknown option {flag}; command must follow --")),
         }
     }
+    if recover {
+        let disallowed = saw_double_dash
+            || check
+            || stats
+            || rootfs.is_some()
+            || cgroup_parent.is_some()
+            || !inputs.is_empty()
+            || !exports.is_empty()
+            || writable.len() > 2
+            || seen.iter().any(|f| f != "--recover" && f != "--state-dir");
+        if disallowed {
+            return Err("--recover accepts only optional --state-dir".into());
+        }
+        return Ok(Action::Recover { state_dir });
+    }
     let rootfs = rootfs.ok_or("expected --rootfs <directory>")?;
     if check && !command.is_empty() { return Err("--check cannot be combined with a command".into()); }
     if !check && command.first().is_none_or(|arg| arg.is_empty()) {
         return Err("missing command after --".into());
     }
-    Ok(Some(Config {
+    Ok(Action::Run(Box::new(Config {
         rootfs,
         command,
         cgroup_parent,
+        state_dir,
         limits,
         check,
         stats,
@@ -245,24 +282,49 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Con
         inputs,
         exports,
         export_limits,
-    }))
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn parse(args: &[&str]) -> Result<Option<Config>, String> {
+    fn parse(args: &[&str]) -> Result<Action, String> {
         parse_args(args.iter().map(OsString::from))
+    }
+    fn parse_run(args: &[&str]) -> Config {
+        match parse(args).unwrap() {
+            Action::Run(config) => *config,
+            other => panic!("expected Run, got {other:?}"),
+        }
     }
     #[test]
     fn parses_limits_and_check() {
-        let c = parse(&["--rootfs", "/base", "--memory", "64MiB", "--swap", "1GiB", "--pids", "32",
-            "--cpu-percent", "50", "--timeout-ms", "1500", "--cgroup-parent", "/delegated", "--stats", "--check"])
-            .unwrap().unwrap();
+        let c = parse_run(&["--rootfs", "/base", "--memory", "64MiB", "--swap", "1GiB", "--pids", "32",
+            "--cpu-percent", "50", "--timeout-ms", "1500", "--cgroup-parent", "/delegated",
+            "--state-dir", "/tmp/wisp-state", "--stats", "--check"]);
         assert_eq!(c.limits, Limits { memory: 64*1024*1024, swap: 1024*1024*1024, pids: 32,
             cpu_percent: 50, timeout: Duration::from_millis(1500) });
         assert!(c.check && c.stats);
         assert_eq!(c.cgroup_parent, Some("/delegated".into()));
+        assert_eq!(c.state_dir, Some("/tmp/wisp-state".into()));
+    }
+    #[test]
+    fn parses_recover_and_rejects_mixed_recover_flags() {
+        assert_eq!(parse(&["--recover"]).unwrap(), Action::Recover { state_dir: None });
+        assert_eq!(
+            parse(&["--recover", "--state-dir", "/tmp/state"]).unwrap(),
+            Action::Recover { state_dir: Some("/tmp/state".into()) }
+        );
+        for args in [
+            vec!["--recover", "--rootfs", "/base"],
+            vec!["--recover", "--check"],
+            vec!["--recover", "--", "/bin/true"],
+            vec!["--recover", "--memory", "64MiB"],
+            vec!["--recover", "--stats"],
+            vec!["--recover", "--recover"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
     }
     #[test]
     fn rejects_invalid_limits() {
@@ -276,8 +338,7 @@ mod tests {
     }
     #[test]
     fn writable_paths_are_explicit_absolute_and_repeatable() {
-        let config = parse(&["--rootfs", "/base", "--writable", "/etc", "--writable", "/opt", "--check"])
-            .unwrap().unwrap();
+        let config = parse_run(&["--rootfs", "/base", "--writable", "/etc", "--writable", "/opt", "--check"]);
         assert_eq!(config.writable, vec![PathBuf::from("/tmp"), "/workspace".into(), "/etc".into(), "/opt".into()]);
         for path in ["relative", "/workspace/../etc"] {
             assert!(parse(&["--rootfs", "/base", "--writable", path, "--check"]).is_err());
@@ -294,7 +355,7 @@ mod tests {
     }
     #[test]
     fn parses_repeatable_inputs_exports_and_export_limits() {
-        let config = parse(&[
+        let config = parse_run(&[
             "--rootfs", "/base",
             "--input", "/host/a.txt:/workspace/a.txt",
             "--input", "/host/dir:/inputs/./dir/",
@@ -303,7 +364,7 @@ mod tests {
             "--max-export-bytes", "8MiB",
             "--max-export-files", "250",
             "--check",
-        ]).unwrap().unwrap();
+        ]);
         assert_eq!(config.inputs, vec![
             Transfer { host: "/host/a.txt".into(), sandbox: "/workspace/a.txt".into() },
             Transfer { host: "/host/dir".into(), sandbox: "/inputs/dir".into() },

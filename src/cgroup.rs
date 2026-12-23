@@ -10,28 +10,67 @@ unsafe extern "C" {
 
 pub struct Cgroup { path: PathBuf }
 
+pub fn resolve_parent(parent: Option<&Path>) -> Result<PathBuf, String> {
+    let parent = match parent {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let membership = fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("cannot detect cgroup v2: {e}"))?;
+            let relative = membership.lines().find_map(|s| s.strip_prefix("0::"))
+                .ok_or("cgroup v2 unified hierarchy is required")?;
+            Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'))
+        }
+    };
+    let parent = fs::canonicalize(&parent).map_err(|e| format!("cannot resolve cgroup parent {}: {e}", parent.display()))?;
+    if !parent.starts_with("/sys/fs/cgroup") {
+        return Err("--cgroup-parent must be under the cgroup v2 mount /sys/fs/cgroup".into());
+    }
+    let enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))
+        .map_err(|e| format!("cannot inspect delegated controllers: {e}"))?;
+    for required in ["cpu", "memory", "pids"] {
+        if !enabled.split_whitespace().any(|c| c == required) {
+            return Err(format!("{required} controller is not enabled for children of {}; use a delegated cgroup with cpu, memory and pids enabled", parent.display()));
+        }
+    }
+    Ok(parent)
+}
+
+pub fn stop_path(path: &Path) -> Result<(), String> {
+    let events = fs::read_to_string(path.join("cgroup.events"))
+        .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
+    if events.lines().any(|line| line == "populated 0") { return Ok(()); }
+    fs::write(path.join("cgroup.kill"), "1")
+        .map_err(|e| format!("cannot kill sandbox cgroup: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let events = fs::read_to_string(path.join("cgroup.events"))
+            .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
+        if events.lines().any(|line| line == "populated 0") { break; }
+        if Instant::now() >= deadline { return Err("sandbox cgroup did not become empty after kill".into()); }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+pub fn recover_path(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot inspect cgroup {}: {err}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("recorded cgroup {} is not a directory", path.display()));
+            }
+        }
+    }
+    stop_path(path)?;
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot remove cgroup {}: {err}", path.display())),
+    }
+}
+
 impl Cgroup {
-    pub fn create(parent: Option<&Path>, name: &str, limits: &Limits) -> Result<Self, String> {
-        let parent = match parent {
-            Some(path) => path.to_path_buf(),
-            None => {
-                let membership = fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("cannot detect cgroup v2: {e}"))?;
-                let relative = membership.lines().find_map(|s| s.strip_prefix("0::"))
-                    .ok_or("cgroup v2 unified hierarchy is required")?;
-                Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'))
-            }
-        };
-        let parent = fs::canonicalize(&parent).map_err(|e| format!("cannot resolve cgroup parent {}: {e}", parent.display()))?;
-        if !parent.starts_with("/sys/fs/cgroup") {
-            return Err("--cgroup-parent must be under the cgroup v2 mount /sys/fs/cgroup".into());
-        }
-        let enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))
-            .map_err(|e| format!("cannot inspect delegated controllers: {e}"))?;
-        for required in ["cpu", "memory", "pids"] {
-            if !enabled.split_whitespace().any(|c| c == required) {
-                return Err(format!("{required} controller is not enabled for children of {}; use a delegated cgroup with cpu, memory and pids enabled", parent.display()));
-            }
-        }
+    pub fn create_in(parent: &Path, name: &str, limits: &Limits) -> Result<Self, String> {
         let path = parent.join(name);
         fs::create_dir(&path).map_err(|e| format!("cannot create cgroup in {}: {e}; a writable delegated cgroup is required", parent.display()))?;
         let group = Self { path };
@@ -103,24 +142,16 @@ impl Cgroup {
     }
 
     pub fn stop(&self) -> Result<(), String> {
-        let events = fs::read_to_string(self.path.join("cgroup.events"))
-            .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
-        if events.lines().any(|line| line == "populated 0") { return Ok(()); }
-        self.kill()?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let events = fs::read_to_string(self.path.join("cgroup.events"))
-                .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
-            if events.lines().any(|line| line == "populated 0") { break; }
-            if Instant::now() >= deadline { return Err("sandbox cgroup did not become empty after kill".into()); }
-            thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
+        stop_path(&self.path)
     }
 
     pub fn cleanup(&self) -> Result<(), String> {
         self.stop()?;
-        fs::remove_dir(&self.path).map_err(|e| format!("cannot remove cgroup {}: {e}", self.path.display()))
+        match fs::remove_dir(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("cannot remove cgroup {}: {err}", self.path.display())),
+        }
     }
 }
 

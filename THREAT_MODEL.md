@@ -48,8 +48,12 @@ file descriptors are closed.
 - Catchable interruption (INT/TERM/HUP) uses parent cleanup. If the parent is
   SIGKILLed, its helper's parent-death chain stops descendants on the tested host;
   the setup child verifies that protection and seccomp prevents changing it.
-  Backing files/cgroups still need an external supervisor to recover them. A
-  supervisor crash, unkillable tasks, or host failure can leave artifacts.
+  Each supervisor writes an `O_CLOEXEC`, `flock`-locked state record in a
+  private `0700` state directory before creating backing storage or cgroups, so
+  `wisp --recover` can reclaim orphaned cgroups and backing directories once the
+  kernel releases the lock on supervisor death (skipping live runs, verifying
+  cgroup emptiness first, and validating recorded paths). Unkillable kernel tasks
+  or host failures before running `wisp --recover` can still leave artifacts.
 - There is no image registry/build service, OCI lifecycle conformance claim,
   broad image compatibility matrix, production security review, or published
   performance result yet.
