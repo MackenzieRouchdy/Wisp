@@ -9,7 +9,7 @@ All notable changes to Wisp are recorded here. The format follows
 The release workflow publishes the section whose heading matches the tag, so
 each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-23
 
 ### Added
 
@@ -107,4 +107,5 @@ exact binary.
   bubblewrap, and HumanEval+, MBPP+, BigCodeBench and CodeContests grading
   harnesses. See [BENCHMARKS.md](BENCHMARKS.md).
 
+[0.2.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.2.0
 [0.1.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.1.0
