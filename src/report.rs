@@ -200,7 +200,9 @@ impl RunReport<'_> {
     pub fn to_json(&self) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(512);
-        out.push_str("{\"schema\":1,\"run_id\":");
+        // A session summary is the run report of a session: it lists its commands.
+        let kind = if self.commands.is_some() { "session" } else { "run" };
+        let _ = write!(out, "{{\"schema\":{},\"kind\":\"{kind}\",\"run_id\":", crate::protocol::REPORT);
         push_json_str(&mut out, self.run_id);
         out.push_str(",\"status\":");
         push_json_str(&mut out, self.status);
@@ -290,6 +292,97 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    fn golden(name: &str) -> &'static str {
+        match name {
+            "run" => include_str!("../protocol/examples/run-report.json"),
+            "session" => include_str!("../protocol/examples/session-summary.json"),
+            _ => unreachable!(),
+        }
+        .trim_end()
+    }
+
+    fn quiet_network() -> NetworkStats {
+        NetworkStats { connections_allowed: 0, connections_denied: 0, bytes_sent: 0, bytes_received: 0 }
+    }
+
+    #[test]
+    fn run_report_matches_the_documented_example() {
+        let map = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
+        let cg = CgroupStats {
+            memory_peak_bytes: 3_145_728,
+            memory_events: map(&[("high", 0), ("max", 0), ("oom", 0), ("oom_kill", 0)]),
+            pids_events: map(&[("max", 0)]),
+            cpu_stat: map(&[("usage_usec", 8100), ("user_usec", 5200), ("system_usec", 2900)]),
+            raw_text: String::new(),
+        };
+        let json = RunReport {
+            run_id: "wisp-4242-1766500000000000000",
+            status: "exited",
+            exit_code: 0,
+            signal: None,
+            timed_out: false,
+            oom_killed: false,
+            wall_ms: 41.25,
+            error: None,
+            cgroup: Some(&cg),
+            exports: ExportStats { entries: 1, bytes: 12 },
+            rootfs_export: None,
+            network_mode: "deny",
+            network: quiet_network(),
+            commands: None,
+            eval: None,
+        }
+        .to_json();
+        assert_eq!(json, golden("run"));
+    }
+
+    #[test]
+    fn session_summary_matches_the_documented_example() {
+        let command = |cmd: &[&str], status: &str, exit_code, wall_ms| CommandAudit {
+            cmd: cmd.iter().map(|s| (*s).to_owned()).collect(),
+            workdir: "/workspace".into(),
+            status: status.into(),
+            exit_code,
+            signal: None,
+            timed_out: false,
+            wall_ms,
+            eval: None,
+        };
+        let commands = [
+            command(&["/bin/sh", "-c", "echo hi"], "exited", 0, 3.5),
+            command(&["/usr/bin/curl", "https://example.com"], "denied", 126, 0.1),
+        ];
+        let eval = EvalResult {
+            status: "exited".into(),
+            exit_code: 0,
+            signal: None,
+            timed_out: false,
+            wall_ms: 120.0,
+            stdout: "5 passed\n".into(),
+            stderr: String::new(),
+            error: None,
+        };
+        let json = RunReport {
+            run_id: "wisp-4243-1766500000000000000",
+            status: "exited",
+            exit_code: 0,
+            signal: None,
+            timed_out: false,
+            oom_killed: false,
+            wall_ms: 950.0,
+            error: None,
+            cgroup: None,
+            exports: ExportStats::default(),
+            rootfs_export: None,
+            network_mode: "deny",
+            network: quiet_network(),
+            commands: Some(&commands),
+            eval: Some(&eval),
+        }
+        .to_json();
+        assert_eq!(json, golden("session"));
+    }
+
     #[test]
     fn formats_valid_escaped_json_report() {
         let mut memory_events = BTreeMap::new();
@@ -330,7 +423,7 @@ mod tests {
         let json = rep.to_json();
         assert_eq!(
             json,
-            "{\"schema\":1,\"run_id\":\"wisp-1-2\",\"status\":\"oom\",\"exit_code\":137,\"signal\":9,\"timed_out\":false,\"oom_killed\":true,\"wall_ms\":12.500,\"error\":\"quote \\\" and \\\\ and \\nline\\u0001\",\"cgroup\":{\"memory_peak_bytes\":4096,\"memory_events\":{\"oom_kill\":1},\"pids_events\":{\"max\":0},\"cpu_stat\":{\"usage_usec\":1234}},\"exports\":{\"entries\":2,\"bytes\":512},\"network\":{\"mode\":\"proxy\",\"connections_allowed\":3,\"connections_denied\":1,\"bytes_sent\":120,\"bytes_received\":450}}"
+            "{\"schema\":1,\"kind\":\"run\",\"run_id\":\"wisp-1-2\",\"status\":\"oom\",\"exit_code\":137,\"signal\":9,\"timed_out\":false,\"oom_killed\":true,\"wall_ms\":12.500,\"error\":\"quote \\\" and \\\\ and \\nline\\u0001\",\"cgroup\":{\"memory_peak_bytes\":4096,\"memory_events\":{\"oom_kill\":1},\"pids_events\":{\"max\":0},\"cpu_stat\":{\"usage_usec\":1234}},\"exports\":{\"entries\":2,\"bytes\":512},\"network\":{\"mode\":\"proxy\",\"connections_allowed\":3,\"connections_denied\":1,\"bytes_sent\":120,\"bytes_received\":450}}"
         );
     }
 

@@ -88,6 +88,10 @@ def run_checks(binary, base, parent):
                 return p
 
             invoke(flags=['--check'])
+            version = json.loads(subprocess.run([str(binary), '--version', '--json'], capture_output=True,
+                                                text=True, timeout=5, check=True).stdout)
+            assert version['kind'] == 'version' and version['schemas']['report'] == 1, version
+            assert version['arch'] == platform.machine() and 'import' in version['features'], version
             passed('configured preflight, assignment, and cleanup')
             # A host listener makes isolation observable: a closed host port alone
             # would not establish that host networking is inaccessible.
@@ -312,7 +316,7 @@ def run_checks(binary, base, parent):
             )
             assert p.returncode == 0 and p.stdout == 'pure-stdout' and p.stderr == '', (p.returncode, p.stdout, p.stderr)
             doc = json.loads(rep_ok.read_text())
-            assert doc['schema'] == 1 and doc['status'] == 'exited' and doc['exit_code'] == 0, doc
+            assert doc['schema'] == 1 and doc['kind'] == 'run' and doc['status'] == 'exited' and doc['exit_code'] == 0, doc
             assert doc['timed_out'] is False and doc['oom_killed'] is False and doc['error'] is None, doc
             assert doc['wall_ms'] >= 0 and doc['cgroup']['memory_peak_bytes'] > 0, doc
             assert doc['exports'] == {'entries': 1, 'bytes': 5}, doc
@@ -703,6 +707,8 @@ def run_checks(binary, base, parent):
             assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
             lines = [json.loads(line) for line in p.stdout.strip().splitlines()]
             assert len(lines) == 6, lines
+            assert all(l['schema'] == 1 and l['kind'] == 'command' for l in lines[:5]), lines
+            assert lines[5]['schema'] == 1 and lines[5]['kind'] == 'session', lines[5]
             # Cmd 1: wrote 10, eval failed (1 != 42).
             assert lines[0]['exit_code'] == 0 and lines[0]['eval']['exit_code'] == 1, lines[0]
             # Cmd 2: saw 10, wrote 42, fresh hidden evaluator passed!
@@ -716,7 +722,7 @@ def run_checks(binary, base, parent):
             assert lines[4]['exit_code'] == 0 and lines[4]['stdout'] == '42' and lines[4]['eval']['exit_code'] == 0, lines[4]
             # Final summary & report audit log.
             sdoc = json.loads(sess_report.read_text())
-            assert sdoc['status'] == 'exited' and len(sdoc['commands']) == 5, sdoc
+            assert sdoc['kind'] == 'session' and sdoc['status'] == 'exited' and len(sdoc['commands']) == 5, sdoc
             assert not suite.groups() and not suite.storage()
             assert not list(state_dir.glob('*.state'))
             passed('interactive wisp session with state persistence, per-command timeout, stray reaping, --allow-cmd, and --eval-mode each (fresh)')
@@ -903,6 +909,7 @@ def run_checks(binary, base, parent):
             good = make_image('good', [base_layer, upper_layer])
             imported = import_dir / 'good-out'
             doc = json.loads(run_import(good, imported).stdout)
+            assert doc['schema'] == 1 and doc['kind'] == 'import', doc
             assert doc['status'] == 'imported' and doc['layers'] == 2 and doc['user_ignored'] == 'nobody', doc
             assert {d['path'] for d in doc['dropped']['paths']} == {'/dev/sda', '/run/fifo'}, doc
             new_root = imported / 'rootfs'

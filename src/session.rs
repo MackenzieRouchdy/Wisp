@@ -118,7 +118,7 @@ impl CommandResult {
     pub fn to_json(&self) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(256);
-        out.push_str("{\"status\":");
+        let _ = write!(out, "{{\"schema\":{},\"kind\":\"command\",\"status\":", crate::protocol::COMMAND);
         report::push_json_str(&mut out, &self.status);
         let _ = write!(out, ",\"exit_code\":{}", self.exit_code);
         match self.signal {
@@ -2066,6 +2066,58 @@ fn extract_json_i32(json: &str, key: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_results_match_the_documented_examples() {
+        let ok = CommandResult {
+            status: "exited".into(),
+            exit_code: 0,
+            signal: None,
+            timed_out: false,
+            wall_ms: 3.5,
+            stdout: "hi\n".into(),
+            stderr: String::new(),
+            error: None,
+            eval: None,
+        };
+        assert_eq!(ok.to_json(), include_str!("../protocol/examples/command-result.json").trim_end());
+
+        // A bad request line is answered with the same shape, exit code 2.
+        let err = parse_session_json_line(r#"{"cmd":[]}"#, Path::new("/")).err().unwrap();
+        let bad = CommandResult {
+            status: "error".into(),
+            exit_code: 2,
+            signal: None,
+            timed_out: false,
+            wall_ms: 0.0,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some(err),
+            eval: None,
+        };
+        assert_eq!(bad.to_json(), include_str!("../protocol/examples/command-error.json").trim_end());
+    }
+
+    #[test]
+    fn documented_session_requests_parse() {
+        let lines: Vec<&str> = include_str!("../protocol/examples/session-requests.jsonl").lines().collect();
+        assert_eq!(lines.len(), 3);
+        let SessionCommand::Exec { req, stdin } = parse_session_json_line(lines[0], Path::new("/w")).unwrap() else {
+            panic!("expected exec");
+        };
+        assert_eq!(req.workdir, Path::new("/w"));
+        assert_eq!(req.timeout, Duration::from_secs(30));
+        assert!(stdin.is_none() && req.env.is_empty());
+        let SessionCommand::Exec { req, stdin } = parse_session_json_line(lines[1], Path::new("/")).unwrap() else {
+            panic!("expected exec");
+        };
+        assert_eq!(req.cmd, [OsString::from("/usr/bin/python3"), OsString::from("main.py")]);
+        assert_eq!(req.workdir, Path::new("/workspace"));
+        assert_eq!(req.timeout, Duration::from_millis(5000));
+        assert_eq!(req.env.len(), 1);
+        assert_eq!(stdin.as_deref(), Some(&b"input line\n"[..]));
+        assert!(matches!(parse_session_json_line(lines[2], Path::new("/")).unwrap(), SessionCommand::Close));
+    }
 
     #[test]
     fn parses_session_json_requests() {

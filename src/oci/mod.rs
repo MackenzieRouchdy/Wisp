@@ -36,7 +36,7 @@ use std::{
 
 pub const IMAGE_CONFIG: &str = "wisp-image.json";
 const ROOTFS: &str = "rootfs";
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = crate::protocol::IMAGE_CONFIG as i64;
 const MAX_IMAGE_CONFIG: u64 = 1024 * 1024;
 /// Uncompressed tar bytes allowed per entry beyond its file data: headers,
 /// pax records and block padding.
@@ -110,7 +110,7 @@ impl ImportSummary {
     }
 
     pub fn to_json(&self, wall_ms: f64) -> String {
-        let mut out = String::from("{\"status\":");
+        let mut out = format!("{{\"schema\":{},\"kind\":\"import\",\"status\":", crate::protocol::IMPORT);
         push_json_str(&mut out, if self.cached { "cached" } else { "imported" });
         out.push_str(",\"rootfs\":");
         push_json_str(&mut out, &self.rootfs().to_string_lossy());
@@ -146,7 +146,7 @@ impl ImportSummary {
 }
 
 pub fn error_json(err: &str, wall_ms: f64) -> String {
-    let mut out = String::from("{\"status\":\"error\",\"error\":");
+    let mut out = format!("{{\"schema\":{},\"kind\":\"import\",\"status\":\"error\",\"error\":", crate::protocol::IMPORT);
     push_json_str(&mut out, err);
     let _ = write!(out, ",\"wall_ms\":{wall_ms:.3}}}");
     out
@@ -718,6 +718,46 @@ mod tests {
 
     fn no_partial(dir: &Path) -> bool {
         fs::read_dir(dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("wisp-partial"))
+    }
+
+    #[test]
+    fn import_outputs_match_the_documented_examples() {
+        let digest = |c: char| Digest::parse(&format!("sha256:{}", c.to_string().repeat(64))).unwrap();
+        let summary = ImportSummary {
+            out: PathBuf::from("/srv/images/python"),
+            format: "oci",
+            config_digest: digest('1').full(),
+            manifest_digest: Some(digest('2').full()),
+            cached: false,
+            layers: 3,
+            stats: unpack::UnpackStats {
+                entries: 4211,
+                bytes: 127_401_984,
+                dropped_count: 1,
+                dropped: vec![("char device", "/dev/console".into())],
+            },
+            user_ignored: Some("nobody".into()),
+        };
+        assert_eq!(summary.to_json(1520.0), include_str!("../../protocol/examples/import-summary.json").trim_end());
+        let err = format!("layer 2 (blobs/sha256/{}) does not match its digest", "3".repeat(64));
+        assert_eq!(error_json(&err, 12.0), include_str!("../../protocol/examples/import-error.json").trim_end());
+
+        let plan = Plan {
+            format: "oci",
+            config_digest: digest('1'),
+            manifest_digest: Some(digest('2')),
+            meta: layout::ImageMeta {
+                architecture: "amd64".into(),
+                os: "linux".into(),
+                env: vec!["PATH=/usr/local/bin:/usr/bin:/bin".into(), "LANG=C.UTF-8".into()],
+                working_dir: Some("/app".into()),
+                entrypoint: None,
+                cmd: Some(vec!["python3".into()]),
+                user: Some("nobody".into()),
+            },
+            layers: Vec::new(),
+        };
+        assert_eq!(image_config_json(&plan), include_str!("../../protocol/examples/wisp-image.json"));
     }
 
     #[test]

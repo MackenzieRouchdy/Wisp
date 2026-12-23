@@ -9,6 +9,7 @@ mod json;
 mod linux;
 mod network;
 mod oci;
+mod protocol;
 mod proxy;
 mod report;
 mod rootfs_export;
@@ -495,8 +496,12 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        Ok(Action::Version) => {
-            println!("wisp {}", env!("CARGO_PKG_VERSION"));
+        Ok(Action::Version { json }) => {
+            if json {
+                println!("{}", protocol::version_json(env!("CARGO_PKG_VERSION")));
+            } else {
+                println!("wisp {}", env!("CARGO_PKG_VERSION"));
+            }
             return ExitCode::SUCCESS;
         }
         Ok(Action::Recover { state_dir }) => {
@@ -611,8 +616,13 @@ mod tests {
     #[test]
     fn version_stands_alone() {
         for flag in ["--version", "-V"] {
-            assert_eq!(parse_args([OsString::from(flag)]).unwrap(), Action::Version);
-            assert!(parse_args([OsString::from(flag), OsString::from("--json")]).is_err());
+            assert_eq!(parse_args([OsString::from(flag)]).unwrap(), Action::Version { json: false });
+            assert_eq!(
+                parse_args([OsString::from(flag), OsString::from("--json")]).unwrap(),
+                Action::Version { json: true }
+            );
+            assert!(parse_args([OsString::from(flag), OsString::from("--rootfs")]).is_err());
+            assert!(parse_args([flag, "--json", "--json"].map(OsString::from)).is_err());
         }
     }
 

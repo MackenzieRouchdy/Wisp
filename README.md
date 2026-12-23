@@ -390,6 +390,7 @@ disk-backed quotas, and bare-metal x86-64/ARM64 benchmark comparisons (including
 ## Documentation
 
 - [Changelog](CHANGELOG.md)
+- [Machine interface for SDKs and harnesses](PROTOCOL.md)
 - [Security policy and vulnerability reporting](SECURITY.md)
 - [Threat model](THREAT_MODEL.md)
 - [Security tests and prerequisites](SECURITY_TESTS.md)

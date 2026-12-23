@@ -1,0 +1,1 @@
+{"schema":1,"format":"oci","config_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","manifest_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","architecture":"amd64","os":"linux","env":["PATH=/usr/local/bin:/usr/bin:/bin","LANG=C.UTF-8"],"working_dir":"/app","entrypoint":null,"cmd":["python3"],"user":"nobody"}
