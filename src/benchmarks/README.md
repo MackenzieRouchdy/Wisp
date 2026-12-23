@@ -109,6 +109,42 @@ The nsjail arguments follow its [upstream CLI](https://github.com/google/nsjail/
 Older versions can fail preflight rather than running an altered policy.
 See also [bubblewrap's policy model](https://github.com/containers/bubblewrap#sandbox-security).
 
+## HumanEval+ / MBPP+ correctness and throughput
+
+Run differential correctness (host Python vs. Wisp) plus concurrent grading
+throughput at 1, 8, and 32 workers against a local `.jsonl` or `.jsonl.gz`
+dataset and a trusted Linux rootfs containing `python3`:
+
+```sh
+python3 src/benchmarks/humaneval_plus.py \
+  --rootfs /path/to/python-rootfs \
+  --dataset /path/to/HumanEvalPlus.jsonl.gz
+```
+
+Options include `--python /usr/bin/python3` (path inside the rootfs),
+repeatable `--runtime wisp|bubblewrap|isolate` for side-by-side throughput
+comparisons, `--limit N` for quick smoke tests, repeatable `--concurrency N`,
+`--skip-correctness`, `--skip-throughput`, `--no-negative-probes`, and
+`--cgroup-parent PATH`. Reports default to
+`src/benchmarks/results/humaneval_plus.json`.
+
+## CodeContests correctness and throughput
+
+Grade real correct and incorrect CodeContests submissions (stdin/stdout, with
+per-problem time and memory limits) on host vs. Wisp and measure concurrent
+throughput:
+
+```sh
+python3 src/benchmarks/code_contests.py \
+  --rootfs /path/to/python-rootfs \
+  --dataset /path/to/code_contests_test.jsonl.gz \
+  --lang python3
+```
+
+Pass `--lang cpp` (with `g++` in the rootfs) to compile and grade C++
+submissions inside Wisp as well. Reports default to
+`src/benchmarks/results/code_contests.json`.
+
 ## Validation and remaining work
 
 ```sh

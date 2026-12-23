@@ -1,2 +1,4 @@
 __pycache__/
 results/latency.json
+results/humaneval_plus.json
+results/code_contests.json
