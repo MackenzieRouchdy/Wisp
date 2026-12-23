@@ -160,11 +160,14 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, 
     }
 }
 
+/// Up to three helper descriptors plus the accompanying `u32` from `pack_helper_fds`.
+type PackedHelperFds = (Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>, u32);
+
 fn pack_helper_fds(
     a: Option<OwnedFd>,
     b: Option<OwnedFd>,
     c: Option<OwnedFd>,
-) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>, u32)> {
+) -> io::Result<PackedHelperFds> {
     let mut slots = [a, b, c];
     let max_fd = slots
         .iter()
@@ -347,7 +350,7 @@ fn apply_readonly_mounts(paths: &[PathBuf]) -> Result<(), String> {
                 let fields: Vec<_> = line.split_whitespace().collect();
                 (fields.get(4) == Some(&target)).then(|| fields[5])
             })
-            .last()
+            .next_back()
             .is_some_and(|opts| opts.split(',').any(|o| o == "ro"));
         if !is_ro {
             return Err(format!(

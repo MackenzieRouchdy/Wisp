@@ -1037,9 +1037,8 @@ mod tests {
                     .unwrap_or("")
                     .to_owned();
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len() + first_line.len() + 1,
-                    format!("{first_line}|{body}")
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first_line}|{body}",
+                    body.len() + first_line.len() + 1
                 );
                 let _ = stream.write_all(resp.as_bytes());
             }

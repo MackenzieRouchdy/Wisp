@@ -272,7 +272,7 @@ pub fn make_bind_readonly(target: &Path) -> Result<(), String> {
     let options = mounts.lines().filter_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
         (fields.get(4) == Some(&target)).then(|| fields[5])
-    }).last().ok_or("new bind mount missing from mountinfo")?;
+    }).next_back().ok_or("new bind mount missing from mountinfo")?;
     let mut flags = 4096 | 32 | 1;
     for option in options.split(',') {
         flags |= match option {
