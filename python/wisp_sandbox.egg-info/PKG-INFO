@@ -1,0 +1,118 @@
+Metadata-Version: 2.4
+Name: wisp-sandbox
+Version: 0.1.0
+Summary: Python SDK for Wisp, a rootless Linux sandbox for disposable command execution
+License-Expression: MIT OR Apache-2.0
+Project-URL: Repository, https://github.com/MackenzieRouchdy/Wisp
+Project-URL: Protocol, https://github.com/MackenzieRouchdy/Wisp/blob/main/PROTOCOL.md
+Classifier: Operating System :: POSIX :: Linux
+Classifier: Programming Language :: Python :: 3
+Classifier: Typing :: Typed
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+
+# wisp-sandbox: Python SDK for Wisp
+
+Run untrusted code in [Wisp](https://github.com/MackenzieRouchdy/Wisp), a rootless Linux sandbox, from
+Python. The SDK drives the `wisp` binary and reads the JSON described in
+[PROTOCOL.md](../PROTOCOL.md). All isolation is enforced by the binary; the SDK
+adds none and takes none away.
+
+- Python 3.9 or newer, standard library only.
+- Runs sandboxes only on Linux, with Wisp 0.2.0 or newer. The package imports
+  anywhere, so type checking and tests work on other systems.
+- Package name `wisp-sandbox`, import name `wisp_sandbox` (the name `wisp` is
+  taken on PyPI).
+
+## Install
+
+Not on PyPI yet. From a checkout:
+
+```sh
+pip install ./python
+```
+
+The SDK needs the `wisp` binary. It looks for an explicit `path=`, then
+`$WISP_BIN`, then `wisp` on `PATH`. To download a release and check it
+against the release's `SHA256SUMS`:
+
+```python
+import wisp_sandbox as wisp
+path = wisp.install("v0.2.0", "/opt/wisp")   # returns /opt/wisp/wisp
+```
+
+Wisp also needs a delegated cgroup v2 subtree; see
+[RESOURCE_LIMITS.md](../RESOURCE_LIMITS.md).
+
+## Use
+
+```python
+import wisp_sandbox as wisp
+
+w = wisp.Wisp(cgroup_parent="/sys/fs/cgroup/.../wisp.service")   # checks the binary once
+
+# One command in a fresh sandbox.
+res = w.run(["python3", "-c", "print(2 + 2)"], rootfs="./alpine",
+            limits=wisp.Limits(memory="256MiB", timeout_ms=5000))
+res.status, res.exit_code, res.stdout     # ("exited", 0, b"4\n")
+
+# Many commands in one sandbox.
+with w.session(rootfs="./alpine", inputs={"./task": "/workspace"}, workdir="/workspace") as s:
+    s.exec(["pip", "install", "-e", "."], timeout_ms=60_000)
+    result = s.exec(["pytest", "-q"], env={"CI": "1"})
+print(s.summary.commands)                 # one audit record per command
+
+# Images, from an OCI layout or a `docker save` tar already on disk.
+image = w.import_image("./python-image", out="./images/python", sandbox=True)
+w.run(["python3", "-V"], rootfs=image)    # also applies the image's env, workdir and command
+```
+
+`run`, `session` and `start` take a `SandboxConfig`, or its fields as keyword
+arguments: `limits` (`Limits`), `network` (`Network`, default deny), `env`,
+`workdir`, `writable`, `readonly`, `allow_cmd`, `inputs`, `exports`,
+`export_rootfs`, `eval` (`Eval`), `cgroup_parent` and `state_dir`.
+
+Detached sessions outlive the Python process:
+
+```python
+d = w.start("job-42", rootfs="./alpine")
+d.exec(["make", "test"])
+summary = w.attach("job-42").stop()
+```
+
+## Results and errors
+
+A command that fails, times out, is denied by `allow_cmd` or is killed by
+the memory limit is a **result**: check `status` (`exited`, `signaled`,
+`timeout`, `oom`, `denied`) and `exit_code`. When a session's sandbox runs
+out of memory, that command's status is `oom` and the session ends.
+
+Exceptions mean Wisp itself could not do what was asked. All derive from
+`WispError`:
+
+- `WispNotFoundError`, `UnsupportedPlatformError`, `IncompatibleWispError`:
+  no usable binary.
+- `UsageError`: Wisp rejected the options (exit code 2); nothing ran.
+- `SetupError`: Wisp failed to set up or clean up; `report` holds its run
+  report when one was written.
+- `SessionClosedError`: the session has ended; `summary` holds its summary.
+- `ImageImportError`, `InstallError`, `ProtocolError`.
+
+## Safety
+
+- Commands are always lists; the SDK never builds a shell command line.
+- Only the `env` you pass reaches the sandbox. The host environment is never
+  forwarded (the `wisp` process itself inherits it, but Wisp drops it).
+- The SDK never leaves a `wisp` process behind: on an exception or Ctrl-C it
+  sends SIGTERM (so Wisp cleans up), then SIGKILL. `Wisp.recover()` reclaims
+  anything left by a crash.
+
+## Tests
+
+```sh
+cd python/tests && python3 -m unittest      # any OS: a fake wisp replays ../protocol/examples
+python3 python/tests/integration/run_integration.py --binary target/release/wisp --rootfs /path/to/alpine
+```
+
+The integration tests need Linux, a user systemd session (or
+`--cgroup-parent`), and an unpacked Alpine minirootfs.

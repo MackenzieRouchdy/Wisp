@@ -69,6 +69,25 @@ jobs:
         working-directory: src/benchmarks
         run: python3 -m unittest test_benchmark test_code_contests test_humaneval_plus
 
+  python-sdk:
+    name: Python SDK unit tests (Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.14']
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests (against a fake wisp that replays protocol/examples)
+        working-directory: python/tests
+        run: python -W error::ResourceWarning -m unittest -v
+
   security:
     name: Kernel security suite (${{ matrix.arch }})
     strategy:
@@ -116,6 +135,11 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Security suite
         run: python3 src/checks/security.py --rootfs "$RUNNER_TEMP/alpine" --report "$RUNNER_TEMP/security-report.json"
+      - name: Python SDK integration tests against the real binary
+        run: |
+          cargo build --locked --release
+          python3 python/tests/integration/run_integration.py \
+            --binary target/release/wisp --rootfs "$RUNNER_TEMP/alpine"
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
