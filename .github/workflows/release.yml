@@ -72,7 +72,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
           cargo build --locked --release --target "$TARGET"
-          file "target/$TARGET/release/wisp" | tee /dev/stderr | grep -q 'statically linked'
+          file "target/$TARGET/release/wisp" | tee /dev/stderr | grep -qE 'statically linked|static-pie linked'
       - name: Fetch pinned Alpine rootfs
         env:
           ARCH: ${{ matrix.arch }}
