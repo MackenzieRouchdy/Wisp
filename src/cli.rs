@@ -1,3 +1,4 @@
+use crate::network::{self, AllowRule, NetworkPolicy, ProxyConfig};
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -26,7 +27,11 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --export SANDBOX:HOST    Export a sandbox file/directory after exit or timeout (repeatable)\n\
   --max-export-bytes BYTES Maximum total bytes copied by --export (default: 256MiB)\n\
   --max-export-files COUNT Maximum total entries copied by --export (default: 4096)\n\
-  --net deny              Isolate networking (default: deny; only supported mode)\n\
+  --net MODE               Network mode: deny (default) or proxy (HTTP/HTTPS/SOCKS5 allowlist)\n\
+  --net-allow HOST[:PORT]  Allow outbound proxy target (repeatable; default port 443; supports *.domain.tld)\n\
+  --net-allow-private      Allow proxy connections to private/loopback/link-local IPs (default: blocked)\n\
+  --max-net-bytes BYTES    Maximum total proxied bytes per run (default: 64MiB)\n\
+  --max-net-conns COUNT    Maximum total proxied connections per run (default: 64)\n\
   --stats                  Print cgroup usage/events to stderr after exit\n\
   --stats-json             Print structured JSON run summary to stderr after exit\n\
   --report PATH            Write structured JSON run summary to PATH (refuses symlinks)\n\
@@ -106,6 +111,7 @@ pub struct Config {
     pub inputs: Vec<Transfer>,
     pub exports: Vec<Transfer>,
     pub export_limits: ExportLimits,
+    pub network: NetworkPolicy,
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,11 +230,16 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/workspace")];
     let mut inputs: Vec<Transfer> = Vec::new();
     let mut exports: Vec<Transfer> = Vec::new();
+    let mut net_mode: Option<String> = None;
+    let mut net_allow: Vec<AllowRule> = Vec::new();
+    let mut net_allow_private = false;
+    let mut max_net_bytes: Option<u64> = None;
+    let mut max_net_conns: Option<u64> = None;
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
         if flag == "--" { saw_double_dash = true; command.extend(args); break; }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
-        if !matches!(flag, "--writable" | "--input" | "--export" | "--env") && !seen.insert(flag.to_owned()) {
+        if !matches!(flag, "--writable" | "--input" | "--export" | "--env" | "--net-allow") && !seen.insert(flag.to_owned()) {
             return Err(format!("duplicate option {flag}"));
         }
         match flag {
@@ -236,18 +247,28 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             "--recover" => recover = true,
             "--stats" => stats = true,
             "--stats-json" => stats_json = true,
+            "--net-allow-private" => net_allow_private = true,
             "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--disk" |
             "--disk-inodes" | "--pids" | "--cpu-percent" | "--timeout-ms" | "--writable" |
             "--workdir" | "--env" | "--report" |
-            "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" => {
+            "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" |
+            "--net-allow" | "--max-net-bytes" | "--max-net-conns" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
                 if value.is_empty() || value == "--" { return Err(format!("missing value for {flag}")); }
                 match flag {
                     "--net" => {
-                        if value != "deny" {
-                            return Err("--net supports only deny; host networking and allowlists are not implemented".into());
+                        let mode = value.to_str().ok_or("invalid --net value")?;
+                        if !matches!(mode, "deny" | "proxy") {
+                            return Err("--net supports only deny or proxy; host networking is not implemented".into());
                         }
+                        net_mode = Some(mode.to_owned());
                     }
+                    "--net-allow" => {
+                        let raw = value.to_str().ok_or("--net-allow must be valid UTF-8")?;
+                        net_allow.push(network::parse_allow_rule(raw)?);
+                    }
+                    "--max-net-bytes" => max_net_bytes = Some(bytes(&value, flag, false)?),
+                    "--max-net-conns" => max_net_conns = Some(number(&value, flag, false)?),
                     "--writable" => {
                         let path = PathBuf::from(value);
                         if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -329,6 +350,11 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             || cgroup_parent.is_some()
             || !inputs.is_empty()
             || !exports.is_empty()
+            || !net_allow.is_empty()
+            || net_allow_private
+            || max_net_bytes.is_some()
+            || max_net_conns.is_some()
+            || net_mode.is_some()
             || writable.len() > 2
             || seen.iter().any(|f| f != "--recover" && f != "--state-dir");
         if disallowed {
@@ -339,6 +365,34 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     if stats && stats_json {
         return Err("--stats and --stats-json cannot be combined".into());
     }
+    let network = match net_mode.as_deref().unwrap_or("deny") {
+        "deny" => {
+            if !net_allow.is_empty()
+                || net_allow_private
+                || max_net_bytes.is_some()
+                || max_net_conns.is_some()
+            {
+                return Err(
+                    "--net-allow, --net-allow-private, --max-net-bytes, and --max-net-conns require --net proxy"
+                        .into(),
+                );
+            }
+            NetworkPolicy::Deny
+        }
+        "proxy" => {
+            if net_allow.is_empty() {
+                return Err("--net proxy requires at least one --net-allow HOST[:PORT] rule".into());
+            }
+            let defaults = ProxyConfig::default();
+            NetworkPolicy::Proxy(ProxyConfig {
+                allow: net_allow,
+                allow_private: net_allow_private,
+                max_bytes: max_net_bytes.unwrap_or(defaults.max_bytes),
+                max_conns: max_net_conns.unwrap_or(defaults.max_conns),
+            })
+        }
+        _ => unreachable!(),
+    };
     let rootfs = rootfs.ok_or("expected --rootfs <directory>")?;
     if check && !command.is_empty() { return Err("--check cannot be combined with a command".into()); }
     if !check && command.first().is_none_or(|arg| arg.is_empty()) {
@@ -360,6 +414,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         inputs,
         exports,
         export_limits,
+        network,
     })))
 }
 
@@ -429,13 +484,63 @@ mod tests {
         }
     }
     #[test]
-    fn networking_defaults_to_deny_and_rejects_other_modes() {
+    fn networking_defaults_to_deny_and_validates_proxy_options() {
         let default = parse(&["--rootfs", "/base", "--check"]).unwrap();
-        assert_eq!(default, parse(&["--rootfs", "/base", "--net", "deny", "--check"]).unwrap());
+        assert_eq!(
+            default,
+            parse(&["--rootfs", "/base", "--net", "deny", "--check"]).unwrap()
+        );
         for mode in ["host", "allow:example.com", "", "none"] {
             assert!(parse(&["--rootfs", "/base", "--net", mode, "--check"]).is_err());
         }
-        assert!(parse(&["--rootfs", "/base", "--net", "deny", "--net", "deny", "--check"]).is_err());
+        assert!(
+            parse(&["--rootfs", "/base", "--net", "deny", "--net", "deny", "--check"]).is_err()
+        );
+        assert!(parse(&["--rootfs", "/base", "--net", "proxy", "--check"]).is_err());
+        for args in [
+            vec!["--rootfs", "/base", "--net-allow", "example.com", "--check"],
+            vec!["--rootfs", "/base", "--net", "deny", "--net-allow", "example.com", "--check"],
+            vec!["--rootfs", "/base", "--net-allow-private", "--check"],
+            vec!["--rootfs", "/base", "--max-net-bytes", "1MiB", "--check"],
+            vec!["--rootfs", "/base", "--max-net-conns", "10", "--check"],
+            vec!["--rootfs", "/base", "--net", "proxy", "--net-allow", "example.com", "--max-net-bytes", "0", "--check"],
+            vec!["--rootfs", "/base", "--net", "proxy", "--net-allow", "example.com", "--max-net-conns", "0", "--check"],
+            vec!["--rootfs", "/base", "--net", "proxy", "--net-allow", "*.com", "--check"],
+            vec!["--recover", "--net", "proxy", "--net-allow", "example.com"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        let cfg = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--net",
+            "proxy",
+            "--net-allow",
+            "pypi.org",
+            "--net-allow",
+            "*.github.com:443",
+            "--net-allow",
+            "198.51.100.1:80",
+            "--net-allow-private",
+            "--max-net-bytes",
+            "4MiB",
+            "--max-net-conns",
+            "12",
+            "--check",
+        ]);
+        assert_eq!(
+            cfg.network,
+            NetworkPolicy::Proxy(ProxyConfig {
+                allow: vec![
+                    network::parse_allow_rule("pypi.org").unwrap(),
+                    network::parse_allow_rule("*.github.com:443").unwrap(),
+                    network::parse_allow_rule("198.51.100.1:80").unwrap(),
+                ],
+                allow_private: true,
+                max_bytes: 4 * 1024 * 1024,
+                max_conns: 12,
+            })
+        );
     }
     #[test]
     fn parses_repeatable_inputs_exports_and_export_limits() {

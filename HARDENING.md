@@ -98,9 +98,10 @@ and environment cleanup, plus the resource/device/overlay behavior. An inherited
 test filter blocks Landlock or seccomp installation to verify startup aborts
 without executing the workload. It changes no host-wide security settings.
 
-Default-deny network isolation is enforced; see `NETWORKING.md`. Allowlist modes,
-broader adversarial coverage, x86-64 runtime validation, and independent review
-remain pending. Catchable signals and `SIGKILL` recovery via `wisp --recover`
+Default-deny network isolation (`--net deny`) and an opt-in host-mediated
+HTTP/HTTPS/SOCKS5 allowlist proxy (`--net proxy`) are enforced; see
+`NETWORKING.md`. Broader adversarial coverage, x86-64 runtime validation, and
+independent review remain pending. Catchable signals and `SIGKILL` recovery via `wisp --recover`
 are tested; see `SECURITY_TESTS.md`. This is
 an experimental runtime, not a verified boundary for hostile multi-tenant use.
 All workloads share the host kernel; protection against kernel zero-days is

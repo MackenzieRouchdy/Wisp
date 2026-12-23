@@ -5,11 +5,13 @@ mod child;
 mod hardening;
 mod linux;
 mod network;
+mod proxy;
 mod report;
 mod signals;
 mod state;
 
 use cli::{Action, Config, USAGE, parse_args};
+use network::NetworkPolicy;
 use std::{
     env, fs, io,
     os::{
@@ -102,6 +104,8 @@ fn run(config: Config) -> Result<ExitStatus, String> {
     let mut timed_out = false;
     let mut collected_stats: Option<cgroup::CgroupStats> = None;
     let mut export_stats = artifacts::ExportStats::default();
+    let mut network_stats = proxy::NetworkStats::default();
+    let network_mode = config.network.mode_name();
 
     let run_result = (|| -> Result<ExitStatus, String> {
         let cgroup_parent = cgroup::resolve_parent(config.cgroup_parent.as_deref())?;
@@ -140,6 +144,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 return Ok(ExitStatus::from_raw((128 + signal) << 8));
             }
             let export_upper = !config.check && !prepared_exports.is_empty();
+            let net_proxy = config.network.is_proxy();
             let spec = child::Spec {
                 rootfs: &rootfs,
                 run_dir: &directory.0,
@@ -147,6 +152,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 disk: config.limits.disk,
                 disk_inodes: config.limits.disk_inodes,
                 export_upper,
+                net_proxy,
                 parent_network: &parent_network,
                 workdir: &config.workdir,
                 env: &config.env,
@@ -154,8 +160,30 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 check: config.check,
                 command: &config.command,
             };
-            let (helper_pid, upper_sock) = child::spawn_native(&spec, membership)?;
+            let child::SpawnResult {
+                helper_pid,
+                upper_sock,
+                proxy_sock,
+            } = child::spawn_native(&spec, membership)?;
             directory.1 = false;
+            // Start the host-side proxy ONLY after `spawn_native` returns so the
+            // supervisor remains strictly single-threaded across `fork(2)`.
+            let mut proxy_server = match (&config.network, proxy_sock) {
+                (NetworkPolicy::Proxy(proxy_cfg), Some(sock)) => {
+                    match proxy::ProxyServer::start(sock, proxy_cfg.clone()) {
+                        Ok(server) => Some(server),
+                        Err(err) => {
+                            let _ = group.stop();
+                            let _ = linux::waitpid_checked(helper_pid, 0);
+                            directory.1 = true;
+                            let _ = group.cleanup();
+                            let _ = directory.cleanup();
+                            return Err(err);
+                        }
+                    }
+                }
+                _ => None,
+            };
             let pidfd = linux::pidfd_open(helper_pid as u32)
                 .map_err(|err| format!("cannot open pidfd for sandbox child: {err}"))?;
             let mut reaped = false;
@@ -206,9 +234,12 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                     }
                 }
             })();
-            // Kill remaining descendants and verify the cgroup is empty before reading
-            // exported artifacts or removing backing files.
+            // Kill remaining descendants and verify the cgroup is empty before
+            // stopping the proxy, reading exported artifacts, or removing files.
             group.stop()?;
+            if let Some(server) = proxy_server.take() {
+                network_stats = server.stop();
+            }
             directory.1 = true;
             // Receive the pinned tmpfs upper_fd (if exports were requested) now that
             // all sandbox processes are dead so the socket peer is guaranteed closed.
@@ -324,6 +355,8 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             error: error_msg,
             cgroup: collected_stats.as_ref(),
             exports: export_stats,
+            network_mode,
+            network: network_stats,
         }
         .to_json();
         if config.stats_json {

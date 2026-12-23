@@ -20,14 +20,18 @@ There are no published performance comparisons yet.
   limits, and a wall-clock timeout.
 - Capability removal, locked privilege restoration, `no_new_privs`, seccomp BPF,
   and Landlock filesystem restrictions.
-- Default-deny networking, including checks for inherited socket access.
+- Default-deny networking (`--net deny`), plus an optional host-mediated
+  allowlist proxy (`--net proxy` with repeatable `--net-allow HOST[:PORT]`)
+  supporting HTTP, HTTPS (`CONNECT`), and SOCKS5 over an isolated loopback
+  listener handed off via `SCM_RIGHTS`, with host-side DNS, SSRF/private-IP
+  blocking, and `--max-net-bytes` / `--max-net-conns` caps.
 - Cleanup on normal exit, timeout, INT/TERM/HUP, tested descendant containment
   after supervisor death, and `wisp --recover` using `flock`-locked run records
   to reclaim cgroups and backing storage left behind after `SIGKILL` or crashes.
 - Configurable `--workdir`, repeatable explicit `--env KEY=VALUE` (host env is
   never inherited), and machine-readable JSON run summaries via `--stats-json`
-  or `--report PATH` (including OOM, timeout, signal, cgroup counters, and
-  export totals).
+  or `--report PATH` (including OOM, timeout, signal, cgroup counters, network
+  totals, and export totals).
 - One-command security checks with disposable fixtures and JSON reports.
 - A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
   results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
@@ -145,18 +149,20 @@ Replace the workload with `--check` to exercise setup and all required controls
 without executing a rootfs program. Run `wisp --recover [--state-dir PATH]` to
 reclaim orphaned cgroups and `/tmp/wisp-*` storage left behind if a supervisor
 was killed with `SIGKILL` or crashed; active runs hold an exclusive `flock` and
-are left untouched. Network deny is the default and currently the only network
-mode.
+are left untouched. Networking defaults to `--net deny`; opt into allowlisted
+outbound access with `--net proxy --net-allow HOST[:PORT]` (supporting HTTP,
+HTTPS `CONNECT`, and SOCKS5, blocking private/loopback/metadata IPs by default
+unless `--net-allow-private` is passed).
 
 ## Status and limits
 
-The current suite passes **31 unit tests and 21 grouped real-kernel cases** on
+The current suite passes **38 unit tests and 22 grouped real-kernel cases** on
 ARM64 Linux. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
 bytes and inodes), selected forbidden syscalls, path restrictions, host
 file/proc visibility, workdir/env/JSON reporting, input staging, bounded
-artifact export and symlink-escape rejection, networking, interruption, and
-crash recovery. Full coverage is documented rather than implied by the case
-count.
+artifact export and symlink-escape rejection, deny-mode and host-mediated proxy
+networking, interruption, and crash recovery. Full coverage is documented
+rather than implied by the case count.
 
 Wisp does not protect against Linux kernel vulnerabilities. It has not received
 an independent security review. The syscall profile is a denylist; Landlock
@@ -167,8 +173,7 @@ trusted. Do not deploy it as a boundary for hostile multi-tenant workloads based
 on these tests alone.
 
 OCI image import/configuration, live workspace bind mounts, persistent
-disk-backed quotas, network allowlists, and broad compatibility testing remain
-future work. The initial latency benchmark runner is available; broader runtime
+disk-backed quotas, and broad compatibility testing remain future work. The initial latency benchmark runner is available; broader runtime
 comparisons, memory/throughput measurements, and published performance results
 remain future work.
 

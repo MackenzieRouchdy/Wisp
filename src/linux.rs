@@ -1,9 +1,17 @@
 //! Linux UAPI used by the single-threaded supervisor and its forked namespace
 //! helper / PID 1 setup child. The supervisor must remain single-threaded before
 //! calling `child::spawn_native` so post-fork setup is safe without re-execing.
-use std::{ffi::{c_char, c_int, c_long, c_ulong, c_void, CString, OsStr, OsString}, io,
-    os::{fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd}, unix::ffi::{OsStrExt, OsStringExt}},
-    path::Path};
+use std::{
+    ffi::{c_char, c_int, c_long, c_ulong, c_void, CString, OsStr, OsString},
+    io,
+    net::{SocketAddr, TcpStream},
+    os::{
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        unix::ffi::{OsStrExt, OsStringExt},
+    },
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[cfg(not(all(target_os = "linux", target_endian = "little", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 compile_error!("supported targets are little-endian Linux aarch64 and x86_64");
@@ -76,7 +84,9 @@ pub const O_CLOEXEC: c_int = 0o2000000;
 pub const O_PATH: c_int = 0o10000000;
 pub const POLLIN: i16 = 0x1;
 pub const POLLPRI: i16 = 0x2;
+pub const POLLOUT: i16 = 0x4;
 pub const POLLERR: i16 = 0x8;
+pub const POLLHUP: i16 = 0x10;
 pub const LOCK_EX: c_int = 2;
 pub const LOCK_NB: c_int = 4;
 pub const WNOHANG: c_int = 1;
@@ -88,11 +98,16 @@ pub const CLONE_NEWPID: c_int = 0x2000_0000;
 pub const CLONE_NEWNET: c_int = 0x4000_0000;
 pub const TMPFS_MAGIC: i64 = 0x0102_1994;
 pub const AF_UNIX: c_int = 1;
+pub const AF_INET: c_int = 2;
+pub const AF_INET6: c_int = 10;
 pub const SOCK_STREAM: c_int = 1;
+pub const SOCK_NONBLOCK: c_int = 0o4000;
 pub const SOCK_CLOEXEC: c_int = 0o2000000;
 pub const SOL_SOCKET: c_int = 1;
+pub const SO_ERROR: c_int = 4;
 pub const SCM_RIGHTS: c_int = 1;
 pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+pub const EINPROGRESS: c_int = 115;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: c_int = 0o40000;
 #[cfg(target_arch = "x86_64")]
@@ -127,6 +142,9 @@ unsafe extern "C" {
     fn chmod(pathname: *const c_char, mode: u32) -> c_int;
     fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
     fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+    fn connect(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
+    fn getsockopt(sockfd: c_int, level: c_int, optname: c_int, optval: *mut c_void, optlen: *mut u32) -> c_int;
     fn socketpair(domain: c_int, kind: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
     fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int;
     fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
@@ -186,6 +204,25 @@ pub struct CMsgHdr {
     pub cmsg_len: usize,
     pub cmsg_level: c_int,
     pub cmsg_type: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrIn {
+    pub sin_family: u16,
+    pub sin_port: u16,
+    pub sin_addr: [u8; 4],
+    pub sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrIn6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
 }
 
 #[repr(C)]
@@ -565,6 +602,115 @@ pub fn recv_fd(sock: BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> {
     }
 }
 
+pub fn connect_nonblock_interruptible(
+    addr: SocketAddr,
+    wake_fd: BorrowedFd<'_>,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let domain = match addr {
+        SocketAddr::V4(_) => AF_INET,
+        SocketAddr::V6(_) => AF_INET6,
+    };
+    let raw = unsafe { socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let res = match addr {
+        SocketAddr::V4(v4) => {
+            let sa = SockAddrIn {
+                sin_family: AF_INET as u16,
+                sin_port: v4.port().to_be(),
+                sin_addr: v4.ip().octets(),
+                sin_zero: [0; 8],
+            };
+            unsafe {
+                connect(
+                    fd.as_raw_fd(),
+                    (&sa as *const SockAddrIn).cast(),
+                    std::mem::size_of::<SockAddrIn>() as u32,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            let sa = SockAddrIn6 {
+                sin6_family: AF_INET6 as u16,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: v6.ip().octets(),
+                sin6_scope_id: v6.scope_id(),
+            };
+            unsafe {
+                connect(
+                    fd.as_raw_fd(),
+                    (&sa as *const SockAddrIn6).cast(),
+                    std::mem::size_of::<SockAddrIn6>() as u32,
+                )
+            }
+        }
+    };
+    if res == 0 {
+        return Ok(TcpStream::from(fd));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(EINPROGRESS) {
+        return Err(err);
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"));
+        }
+        let mut fds = [
+            PollFd {
+                fd: fd.as_raw_fd(),
+                events: POLLOUT,
+                revents: 0,
+            },
+            PollFd {
+                fd: wake_fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        match poll_fds(&mut fds, ms) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"));
+            }
+            Ok(_) => {
+                if fds[1].revents != 0 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "proxy shutdown"));
+                }
+                if fds[0].revents != 0 {
+                    let mut so_err: c_int = 0;
+                    let mut len = std::mem::size_of::<c_int>() as u32;
+                    if unsafe {
+                        getsockopt(
+                            fd.as_raw_fd(),
+                            SOL_SOCKET,
+                            SO_ERROR,
+                            (&mut so_err as *mut c_int).cast(),
+                            &mut len,
+                        )
+                    } < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if so_err == 0 {
+                        return Ok(TcpStream::from(fd));
+                    }
+                    return Err(io::Error::from_raw_os_error(so_err));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +724,18 @@ mod tests {
         assert_eq!(std::mem::size_of::<MsgHdr>(), 56);
         assert_eq!(std::mem::size_of::<CMsgHdr>(), 16);
         assert_eq!(std::mem::size_of::<CMsgBuf>(), 24);
+        assert_eq!(std::mem::size_of::<SockAddrIn>(), 16);
+        assert_eq!(std::mem::size_of::<SockAddrIn6>(), 28);
+    }
+
+    #[test]
+    fn nonblock_connect_succeeds_and_respects_wake_pipe() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (wake_r, _wake_w) = pipe_nonblock().unwrap();
+        let stream = connect_nonblock_interruptible(addr, wake_r.as_fd(), Duration::from_secs(2)).unwrap();
+        let _accepted = listener.accept().unwrap();
+        drop(stream);
     }
 
     #[test]

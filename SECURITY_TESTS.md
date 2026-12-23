@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 31 unit tests and 21 grouped kernel cases.
+A successful run currently reports 38 unit tests and 22 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -78,7 +78,8 @@ cargo test --bin wisp
 | Case | Required observation |
 | --- | --- |
 | Runtime preflight | Limits read back exactly; namespace/mount/hardening setup succeeds |
-| Networking | Own netns; real host TCP and abstract UNIX listeners inaccessible; IPv4/IPv6, DNS, LAN/metadata and alternate socket transports denied |
+| Networking (deny) | Own netns; real host TCP and abstract UNIX listeners inaccessible; IPv4/IPv6, DNS, LAN/metadata and alternate socket transports denied |
+| Networking (proxy) | `--net proxy` requires `--net-allow`; HTTP, HTTPS `CONNECT`, and SOCKS5 (domain & IPv4) forward allowlisted targets and deny others; loopback/localhost/metadata stay blocked by default even when listed; direct bypasses and host abstract sockets remain blocked; `--max-net-bytes`, `--max-net-conns`, and JSON network counters are enforced |
 | Host file/proc access | A real host sentinel remains hidden through absolute paths, symlinks, `..`, `/proc/self/root`, `/proc/1/root`; host process environment is absent |
 | Privileges and kernel surface | All capability sets empty after exec, including a setuid-marked exec; attempts to regain privileges or clear parent-death protection fail; selected syscalls denied; normal fork/exec/threads still work |
 | File descriptors/environment | Extra inherited file/socket descriptors closed; socket stdio rejected; host environment sentinel removed |

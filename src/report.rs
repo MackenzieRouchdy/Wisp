@@ -4,6 +4,7 @@ use crate::{
     cgroup::CgroupStats,
     cli::Transfer,
     linux as sys,
+    proxy::NetworkStats,
 };
 use std::{
     collections::BTreeMap,
@@ -152,6 +153,8 @@ pub struct RunReport<'a> {
     pub error: Option<&'a str>,
     pub cgroup: Option<&'a CgroupStats>,
     pub exports: ExportStats,
+    pub network_mode: &'a str,
+    pub network: NetworkStats,
 }
 
 pub fn push_json_str(out: &mut String, s: &str) {
@@ -239,8 +242,17 @@ impl RunReport<'_> {
         }
         let _ = write!(
             out,
-            ",\"exports\":{{\"entries\":{},\"bytes\":{}}}}}",
+            ",\"exports\":{{\"entries\":{},\"bytes\":{}}},\"network\":{{\"mode\":",
             self.exports.entries, self.exports.bytes
+        );
+        push_json_str(&mut out, self.network_mode);
+        let _ = write!(
+            out,
+            ",\"connections_allowed\":{},\"connections_denied\":{},\"bytes_sent\":{},\"bytes_received\":{}}}}}",
+            self.network.connections_allowed,
+            self.network.connections_denied,
+            self.network.bytes_sent,
+            self.network.bytes_received
         );
         out
     }
@@ -280,11 +292,18 @@ mod tests {
             error: Some("quote \" and \\ and \nline\x01"),
             cgroup: Some(&cg),
             exports: ExportStats { entries: 2, bytes: 512 },
+            network_mode: "proxy",
+            network: NetworkStats {
+                connections_allowed: 3,
+                connections_denied: 1,
+                bytes_sent: 120,
+                bytes_received: 450,
+            },
         };
         let json = rep.to_json();
         assert_eq!(
             json,
-            "{\"schema\":1,\"run_id\":\"wisp-1-2\",\"status\":\"oom\",\"exit_code\":137,\"signal\":9,\"timed_out\":false,\"oom_killed\":true,\"wall_ms\":12.500,\"error\":\"quote \\\" and \\\\ and \\nline\\u0001\",\"cgroup\":{\"memory_peak_bytes\":4096,\"memory_events\":{\"oom_kill\":1},\"pids_events\":{\"max\":0},\"cpu_stat\":{\"usage_usec\":1234}},\"exports\":{\"entries\":2,\"bytes\":512}}"
+            "{\"schema\":1,\"run_id\":\"wisp-1-2\",\"status\":\"oom\",\"exit_code\":137,\"signal\":9,\"timed_out\":false,\"oom_killed\":true,\"wall_ms\":12.500,\"error\":\"quote \\\" and \\\\ and \\nline\\u0001\",\"cgroup\":{\"memory_peak_bytes\":4096,\"memory_events\":{\"oom_kill\":1},\"pids_events\":{\"max\":0},\"cpu_stat\":{\"usage_usec\":1234}},\"exports\":{\"entries\":2,\"bytes\":512},\"network\":{\"mode\":\"proxy\",\"connections_allowed\":3,\"connections_denied\":1,\"bytes_sent\":120,\"bytes_received\":450}}"
         );
     }
 

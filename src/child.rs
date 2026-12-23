@@ -1,4 +1,10 @@
-use crate::{cli::EnvVar, hardening, linux as sys, network, signals};
+use crate::{
+    cli::EnvVar,
+    hardening,
+    linux as sys,
+    network::{self, VerifyMode},
+    signals,
+};
 use std::{
     env,
     ffi::OsString,
@@ -22,6 +28,7 @@ pub struct Spec<'a> {
     pub disk: u64,
     pub disk_inodes: u64,
     pub export_upper: bool,
+    pub net_proxy: bool,
     pub parent_network: &'a Path,
     pub workdir: &'a Path,
     pub env: &'a [EnvVar],
@@ -69,13 +76,17 @@ fn write_byte(fd: i32, byte: u8) -> io::Result<()> {
     }
 }
 
+pub struct SpawnResult {
+    pub helper_pid: i32,
+    pub upper_sock: Option<OwnedFd>,
+    pub proxy_sock: Option<OwnedFd>,
+}
+
 /// Fork the namespace helper from the single-threaded supervisor, join the
 /// sandbox cgroup before unsharing namespaces and writing UID/GID maps, then
 /// fork PID 1 to mount the bounded tmpfs-backed overlay, apply hardening, and
 /// exec the workload. Eliminates both external `unshare` and re-execing `wisp`.
-/// When `spec.export_upper` is true, returns the supervisor end of the UNIX
-/// socketpair over which PID 1 sends an `O_DIRECTORY` FD to the overlay upper.
-pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<(i32, Option<OwnedFd>), String> {
+pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<SpawnResult, String> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     let (cg_ready_r, cg_ready_w) =
@@ -83,6 +94,13 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<(i32, Option<
     let (upper_parent, upper_child) = if spec.export_upper {
         let (p, c) = sys::socketpair_cloexec()
             .map_err(|e| format!("create overlay export socketpair: {e}"))?;
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
+    let (proxy_parent, proxy_child) = if spec.net_proxy {
+        let (p, c) = sys::socketpair_cloexec()
+            .map_err(|e| format!("create network proxy socketpair: {e}"))?;
         (Some(p), Some(c))
     } else {
         (None, None)
@@ -95,21 +113,56 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<(i32, Option<
     if helper_pid == 0 {
         drop(cg_ready_r);
         drop(upper_parent);
-        run_helper(spec, parent_pid, cgroup_procs, cg_ready_w, upper_child);
+        drop(proxy_parent);
+        run_helper(spec, parent_pid, cgroup_procs, cg_ready_w, upper_child, proxy_child);
     }
     drop(cgroup_procs);
     drop(cg_ready_w);
     drop(upper_child);
+    drop(proxy_child);
     let synced = read_byte(cg_ready_r.as_raw_fd());
     drop(cg_ready_r);
     match synced {
-        Ok(Some(b'O')) => Ok((helper_pid, upper_parent)),
+        Ok(Some(b'O')) => Ok(SpawnResult {
+            helper_pid,
+            upper_sock: upper_parent,
+            proxy_sock: proxy_parent,
+        }),
         _ => {
             drop(upper_parent);
+            drop(proxy_parent);
             let _ = sys::waitpid_checked(helper_pid, 0);
             Err("cannot assign child to cgroup before namespace setup".into())
         }
     }
+}
+
+fn pack_helper_fds(
+    a: Option<OwnedFd>,
+    b: Option<OwnedFd>,
+) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, u32)> {
+    let mut slots = [a, b];
+    let max_fd = slots
+        .iter()
+        .flatten()
+        .map(|fd| fd.as_raw_fd())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        if let Some(fd) = slot.take() {
+            *slot = Some(sys::move_fd_cloexec(fd, max_fd + 1 + idx as i32)?);
+        }
+    }
+    let mut next_target = 3_i32;
+    for slot in slots.iter_mut() {
+        if let Some(fd) = slot.take() {
+            *slot = Some(sys::move_fd_cloexec(fd, next_target)?);
+            next_target += 1;
+        }
+    }
+    let [a, b] = slots;
+    Ok((a, b, next_target as u32))
 }
 
 fn run_helper(
@@ -118,6 +171,7 @@ fn run_helper(
     cgroup_procs: File,
     cg_ready_w: OwnedFd,
     upper_child: Option<OwnedFd>,
+    proxy_child: Option<OwnedFd>,
 ) -> ! {
     // Arm SIGKILL on supervisor death and confirm parent did not die before prctl.
     if unsafe { sys::prctl(1, 9_u64, 0_u64, 0_u64, 0_u64) } < 0
@@ -138,26 +192,15 @@ fn run_helper(
     drop(cg_ready_w);
     // Close all parent-only descriptors (including RunRecord flock and signal
     // pipes) and any extra inherited FDs before unsharing namespaces.
-    let upper_child = match upper_child {
-        Some(sock) => {
-            let Ok(moved) = sys::move_fd_cloexec(sock, 3) else {
-                eprintln!("wisp: prepare overlay export socket: {}", io::Error::last_os_error());
-                unsafe { sys::_exit(125) };
-            };
-            if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 4_u32, u32::MAX, 0_u32) } < 0 {
-                eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
-                unsafe { sys::_exit(125) };
-            }
-            Some(moved)
-        }
-        None => {
-            if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 3_u32, u32::MAX, 0_u32) } < 0 {
-                eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
-                unsafe { sys::_exit(125) };
-            }
-            None
-        }
+    let Ok((upper_child, proxy_child, first_close_fd)) = pack_helper_fds(upper_child, proxy_child)
+    else {
+        eprintln!("wisp: prepare helper IPC sockets: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
     };
+    if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, first_close_fd, u32::MAX, 0_u32) } < 0 {
+        eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    }
 
     let uid = unsafe { sys::geteuid() };
     let gid = unsafe { sys::getegid() };
@@ -206,7 +249,7 @@ fn run_helper(
             unsafe { sys::_exit(125) };
         }
         drop(go_r);
-        match setup_and_exec(spec, upper_child) {
+        match setup_and_exec(spec, upper_child, proxy_child) {
             Ok(()) => unsafe { sys::_exit(0) },
             Err(error) => {
                 eprintln!("wisp: child setup: {error}");
@@ -216,6 +259,7 @@ fn run_helper(
     }
 
     drop(upper_child);
+    drop(proxy_child);
     drop(ready_w);
     drop(go_r);
     if matches!(read_byte(ready_r.as_raw_fd()), Ok(Some(b'R'))) {
@@ -246,14 +290,33 @@ fn write_id_maps(uid: u32, gid: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn setup_and_exec(spec: &Spec<'_>, upper_sock: Option<OwnedFd>) -> Result<(), String> {
+fn setup_and_exec(
+    spec: &Spec<'_>,
+    upper_sock: Option<OwnedFd>,
+    proxy_sock: Option<OwnedFd>,
+) -> Result<(), String> {
     if unsafe { sys::getpid() } != 1 {
         return Err("internal setup must run as PID 1 in a fresh PID namespace".into());
     }
     if spec.command.is_empty() != spec.check {
         return Err("invalid internal workload arguments".into());
     }
-    network::verify(spec.parent_network)?;
+    network::verify(spec.parent_network, VerifyMode::Deny)?;
+
+    let proxy_port = if let Some(sock) = proxy_sock {
+        // Bring up the isolated loopback interface and bind the proxy listener
+        // before dropping capabilities, then hand the listener FD to the host
+        // supervisor and drop the child's copy before hardening.
+        network::bring_up_loopback()?;
+        let (listener, port) = network::bind_proxy_listener()?;
+        sys::send_fd(sock.as_fd(), listener.as_fd())
+            .map_err(|e| format!("send proxy listener descriptor to supervisor: {e}"))?;
+        drop(listener);
+        drop(sock);
+        Some(port)
+    } else {
+        None
+    };
 
     // All mounts occur before any capability is dropped. The host-loaded Rust
     // process continues running across pivot_root without a libc in the rootfs.
@@ -401,7 +464,12 @@ fn setup_and_exec(spec: &Spec<'_>, upper_sock: Option<OwnedFd>) -> Result<(), St
     )?;
 
     hardening::apply(spec.writable)?;
-    network::verify(spec.parent_network)?;
+    let verify_mode = if proxy_port.is_some() {
+        VerifyMode::ProxyLoopbackUp
+    } else {
+        VerifyMode::Deny
+    };
+    network::verify(spec.parent_network, verify_mode)?;
     if spec.workdir != Path::new("/") {
         contextual(
             env::set_current_dir(spec.workdir),
@@ -417,6 +485,18 @@ fn setup_and_exec(spec: &Spec<'_>, upper_sock: Option<OwnedFd>) -> Result<(), St
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LANG", "C");
+    if let Some(port) = proxy_port {
+        let http_url = format!("http://127.0.0.1:{port}");
+        let socks_url = format!("socks5h://127.0.0.1:{port}");
+        cmd.env("HTTP_PROXY", &http_url)
+            .env("HTTPS_PROXY", &http_url)
+            .env("ALL_PROXY", &socks_url)
+            .env("http_proxy", &http_url)
+            .env("https_proxy", &http_url)
+            .env("all_proxy", &socks_url)
+            .env("NO_PROXY", "localhost,127.0.0.1,::1")
+            .env("no_proxy", "localhost,127.0.0.1,::1");
+    }
     for entry in spec.env {
         cmd.env(&entry.key, &entry.value);
     }

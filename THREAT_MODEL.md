@@ -40,7 +40,14 @@ file descriptors are closed.
   files and escaping/looping symlink chains, sanitizes permissions, and enforces
   `--max-export-bytes` and `--max-export-files`. Live host bind mounts are not
   implemented.
-- Networking is deny-only. No DNS/hostname allowlist or proxy mode exists.
+- Networking defaults to deny-only (`--net deny`). Opt-in `--net proxy`
+  requires explicit `--net-allow` rules, mediates HTTP/HTTPS/SOCKS5 traffic
+  from the host supervisor over a loopback listener passed via `SCM_RIGHTS`,
+  resolves DNS on the host, blocks loopback/private/link-local/metadata IPs by
+  default (unless `--net-allow-private` is set), and enforces byte/connection
+  caps. HTTPS tunnels are not MITM-inspected, so filtering is at domain+port
+  granularity. Direct IP/UDP bypasses remain blocked by the isolated network
+  namespace, and host networking (`--net host`) is not implemented.
   Namespace isolation does not prohibit data flow through caller-supplied stdio.
 - Memory/swap/PID/CPU limits and scratch disk byte/inode limits cover the child
   group, including setup. All sandbox writes go to an in-namespace `tmpfs`

@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 
 CASES = []
 LAST_CASE = time.monotonic()
@@ -110,6 +111,142 @@ def run_checks(binary, base, parent):
                 assert not suite.groups()
                 assert not suite.storage()
             passed('isolated netns, host TCP/abstract sockets, IPv4/IPv6, LAN/metadata, DNS, raw/VSOCK sockets, and inherited sockets')
+
+            # Host-mediated HTTP, HTTPS CONNECT, and SOCKS5 allowlist proxy checks.
+            invoke(flags=['--net', 'proxy', '--net-allow', 'example.com:443', '--check'])
+            p = suite.execute([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                               '--state-dir', str(state_dir), '--net', 'proxy', '--check'],
+                              capture_output=True, text=True, timeout=8)
+            assert p.returncode == 2 and '--net-allow' in p.stderr, (p.returncode, p.stderr)
+
+            proxy_stop = threading.Event()
+            http_srv = socket.socket()
+            http_srv.bind(('127.0.0.1', 0))
+            http_srv.listen(8)
+            http_srv.settimeout(0.1)
+            echo_srv = socket.socket()
+            echo_srv.bind(('127.0.0.1', 0))
+            echo_srv.listen(8)
+            echo_srv.settimeout(0.1)
+            blocked_srv = socket.socket()
+            blocked_srv.bind(('127.0.0.1', 0))
+            blocked_srv.listen(8)
+            proxy_unix = socket.socket(socket.AF_UNIX)
+            proxy_abstract = f'wisp-proxy-check-{os.getpid()}'
+            proxy_unix.bind('\0' + proxy_abstract)
+            proxy_unix.listen(4)
+
+            def serve_http():
+                while not proxy_stop.is_set():
+                    try:
+                        conn, _ = http_srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2)
+                        try:
+                            _ = conn.recv(1024)
+                            body = b'wisp-proxy-http-ok'
+                            conn.sendall(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
+                        except OSError:
+                            pass
+
+            def serve_echo():
+                while not proxy_stop.is_set():
+                    try:
+                        conn, _ = echo_srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2)
+                        try:
+                            while True:
+                                chunk = conn.recv(1024)
+                                if not chunk:
+                                    break
+                                conn.sendall(chunk)
+                        except OSError:
+                            pass
+
+            t_http = threading.Thread(target=serve_http, daemon=True)
+            t_echo = threading.Thread(target=serve_echo, daemon=True)
+            t_http.start()
+            t_echo.start()
+            try:
+                http_port = http_srv.getsockname()[1]
+                echo_port = echo_srv.getsockname()[1]
+                blocked_port = blocked_srv.getsockname()[1]
+                proxy_rep = Path(temporary) / 'proxy-report.json'
+                p = suite.execute(
+                    [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                     '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                     '--timeout-ms', '4000', '--net', 'proxy', '--net-allow-private',
+                     '--net-allow', f'127.0.0.1:{http_port}',
+                     '--net-allow', f'127.0.0.1:{echo_port}',
+                     '--net-allow', f'localhost:{echo_port}',
+                     '--report', str(proxy_rep), '--',
+                     '/bin/network-probe', 'proxy', str(http_port), str(echo_port),
+                     str(blocked_port), proxy_abstract],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+                assert f'namespace={os.readlink("/proc/self/ns/net")}' not in p.stdout
+                assert 'proxy_verified=1' in p.stdout, p.stdout
+                pdoc = json.loads(proxy_rep.read_text())
+                assert pdoc['network']['mode'] == 'proxy', pdoc
+                assert pdoc['network']['connections_allowed'] == 4, pdoc
+                assert pdoc['network']['connections_denied'] == 4, pdoc
+                assert pdoc['network']['bytes_sent'] > 0 and pdoc['network']['bytes_received'] > 0, pdoc
+
+                # Without --net-allow-private, loopback/localhost/metadata stay blocked even if listed.
+                priv_rep = Path(temporary) / 'proxy-private-report.json'
+                p = suite.execute(
+                    [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                     '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                     '--timeout-ms', '4000', '--net', 'proxy',
+                     '--net-allow', f'127.0.0.1:{echo_port}',
+                     '--net-allow', f'localhost:{echo_port}',
+                     '--net-allow', '169.254.169.254:80',
+                     '--report', str(priv_rep), '--',
+                     '/bin/network-probe', 'proxy-private-blocked', str(echo_port), proxy_abstract],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert p.returncode == 0 and 'private_blocked=1' in p.stdout, (p.returncode, p.stdout, p.stderr)
+                priv_doc = json.loads(priv_rep.read_text())
+                assert priv_doc['network']['connections_allowed'] == 0, priv_doc
+                assert priv_doc['network']['connections_denied'] == 4, priv_doc
+
+                # Enforce --max-net-bytes and --max-net-conns end-to-end.
+                lim_rep = Path(temporary) / 'proxy-limits-report.json'
+                p = suite.execute(
+                    [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                     '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                     '--timeout-ms', '4000', '--net', 'proxy', '--net-allow-private',
+                     '--net-allow', f'127.0.0.1:{echo_port}',
+                     '--max-net-bytes', '16', '--max-net-conns', '1',
+                     '--report', str(lim_rep), '--',
+                     '/bin/network-probe', 'proxy-limits', str(echo_port)],
+                    capture_output=True, text=True, timeout=8,
+                )
+                assert p.returncode == 0 and 'proxy_limits_ok=1' in p.stdout, (p.returncode, p.stdout, p.stderr)
+                lim_doc = json.loads(lim_rep.read_text())
+                assert lim_doc['network']['bytes_sent'] + lim_doc['network']['bytes_received'] <= 16, lim_doc
+                assert lim_doc['network']['connections_allowed'] == 1, lim_doc
+                assert lim_doc['network']['connections_denied'] >= 1, lim_doc
+                assert not suite.groups() and not suite.storage()
+            finally:
+                proxy_stop.set()
+                http_srv.close()
+                echo_srv.close()
+                blocked_srv.close()
+                proxy_unix.close()
+                t_http.join(timeout=2)
+                t_echo.join(timeout=2)
+            passed('host-mediated HTTP/HTTPS/SOCKS5 proxy allowlist, private-IP blocking, and byte/connection caps')
             invoke(['/bin/security-probe', 'hostpaths', str(host_marker), str(os.getpid())])
             assert host_marker.read_text() == 'host sentinel: must not be visible in the sandbox'
             passed('host files and host proc are hidden through absolute paths, symlinks, traversal and proc root links')
