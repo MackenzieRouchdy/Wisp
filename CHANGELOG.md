@@ -9,6 +9,25 @@ All notable changes to Wisp are recorded here. The format follows
 The release workflow publishes the section whose heading matches the tag, so
 each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
+## [Unreleased]
+
+### Added
+
+- [PROTOCOL.md](PROTOCOL.md): the machine interface for SDKs and harnesses,
+  covering run reports, session requests and results, session summaries,
+  import output, `wisp-image.json` and exit codes, with stability rules. Its
+  examples live in `protocol/examples/` and are checked by the tests.
+- `wisp --version --json`: the version, architecture, the schema version of
+  each format, and a list of optional features.
+- A `"kind"` field in every JSON object Wisp writes for programs: `run`,
+  `session`, `command`, `import` or `version`.
+- `"schema":1` in session command results (`wisp session` lines and
+  `wisp exec --json`), which had no schema field, and in the `wisp import`
+  summary and error report.
+
+These are additions only: every schema stays at version 1, and clients that
+ignore unknown fields need no change.
+
 ## [0.1.0] - 2026-12-23
 
 First tagged release. Wisp is experimental: required isolation controls fail

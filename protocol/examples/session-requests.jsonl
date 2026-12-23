@@ -1,0 +1,3 @@
+{"cmd":["/bin/sh","-c","echo hi"]}
+{"op":"exec","cmd":["/usr/bin/python3","main.py"],"workdir":"/workspace","env":{"PYTHONUNBUFFERED":"1"},"stdin":"input line\n","timeout_ms":5000}
+{"op":"close"}
