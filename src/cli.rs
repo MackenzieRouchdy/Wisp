@@ -14,6 +14,8 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --state-dir PATH         Directory for crash-recovery run state (default: $XDG_RUNTIME_DIR/wisp or /tmp/wisp-state-$UID)\n\
   --memory BYTES           Memory limit; supports KiB, MiB, GiB (default: 512MiB)\n\
   --swap BYTES             Additional swap allowance (default: 0)\n\
+  --disk BYTES             Scratch overlay size limit; supports KiB, MiB, GiB (default: 256MiB)\n\
+  --disk-inodes COUNT      Maximum inodes in scratch overlay (default: 16384)\n\
   --pids COUNT             Maximum processes/threads, including setup (default: 128)\n\
   --cpu-percent PERCENT    CPU quota; 100 = one CPU (default: 100)\n\
   --timeout-ms MS          Wall-clock limit including setup (default: 30000)\n\
@@ -38,6 +40,8 @@ Exit status: command status, 124 timeout, 125 setup/cleanup error, 128+signal in
 pub struct Limits {
     pub memory: u64,
     pub swap: u64,
+    pub disk: u64,
+    pub disk_inodes: u64,
     pub pids: u64,
     pub cpu_percent: u64,
     pub timeout: Duration,
@@ -45,8 +49,15 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory: 512 * 1024 * 1024, swap: 0, pids: 128, cpu_percent: 100,
-            timeout: Duration::from_secs(30) }
+        Self {
+            memory: 512 * 1024 * 1024,
+            swap: 0,
+            disk: 256 * 1024 * 1024,
+            disk_inodes: 16_384,
+            pids: 128,
+            cpu_percent: 100,
+            timeout: Duration::from_secs(30),
+        }
     }
 }
 
@@ -188,9 +199,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             "--check" => check = true,
             "--recover" => recover = true,
             "--stats" => stats = true,
-            "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--pids" |
-            "--cpu-percent" | "--timeout-ms" | "--writable" | "--input" | "--export" |
-            "--max-export-bytes" | "--max-export-files" | "--net" => {
+            "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--disk" |
+            "--disk-inodes" | "--pids" | "--cpu-percent" | "--timeout-ms" | "--writable" |
+            "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
                 if value.is_empty() || value == "--" { return Err(format!("missing value for {flag}")); }
                 match flag {
@@ -234,6 +245,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                     }
                     "--memory" => limits.memory = bytes(&value, flag, false)?,
                     "--swap" => limits.swap = bytes(&value, flag, true)?,
+                    "--disk" => limits.disk = bytes(&value, flag, false)?,
+                    "--disk-inodes" => limits.disk_inodes = number(&value, flag, false)?,
                     "--pids" => limits.pids = number(&value, flag, false)?,
                     "--cpu-percent" => {
                         limits.cpu_percent = number(&value, flag, false)?;
@@ -299,10 +312,12 @@ mod tests {
     }
     #[test]
     fn parses_limits_and_check() {
-        let c = parse_run(&["--rootfs", "/base", "--memory", "64MiB", "--swap", "1GiB", "--pids", "32",
+        let c = parse_run(&["--rootfs", "/base", "--memory", "64MiB", "--swap", "1GiB",
+            "--disk", "32MiB", "--disk-inodes", "2048", "--pids", "32",
             "--cpu-percent", "50", "--timeout-ms", "1500", "--cgroup-parent", "/delegated",
             "--state-dir", "/tmp/wisp-state", "--stats", "--check"]);
-        assert_eq!(c.limits, Limits { memory: 64*1024*1024, swap: 1024*1024*1024, pids: 32,
+        assert_eq!(c.limits, Limits { memory: 64*1024*1024, swap: 1024*1024*1024,
+            disk: 32*1024*1024, disk_inodes: 2048, pids: 32,
             cpu_percent: 50, timeout: Duration::from_millis(1500) });
         assert!(c.check && c.stats);
         assert_eq!(c.cgroup_parent, Some("/delegated".into()));
@@ -329,11 +344,15 @@ mod tests {
     #[test]
     fn rejects_invalid_limits() {
         for (flag, value) in [("--memory", "0"), ("--memory", "18446744073709551615GiB"),
+            ("--disk", "0"), ("--disk", "18446744073709551615GiB"), ("--disk", "1MB"),
+            ("--disk-inodes", "0"), ("--disk-inodes", "-1"),
             ("--pids", "-1"), ("--pids", "0"), ("--cpu-percent", "0"), ("--cpu-percent", "100001"),
             ("--timeout-ms", "0"), ("--timeout-ms", "86400001"), ("--memory", "1MB")] {
             assert!(parse(&["--rootfs", "/base", flag, value, "--check"]).is_err(), "{flag} {value}");
         }
         assert!(parse(&["--rootfs", "/base", "--memory", "1MiB", "--memory", "2MiB", "--check"]).is_err());
+        assert!(parse(&["--rootfs", "/base", "--disk", "1MiB", "--disk", "2MiB", "--check"]).is_err());
+        assert!(parse(&["--rootfs", "/base", "--disk-inodes", "16", "--disk-inodes", "32", "--check"]).is_err());
         assert!(parse(&["--rootfs", "/base", "--check", "--", "/bin/true"]).is_err());
     }
     #[test]

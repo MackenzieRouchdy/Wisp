@@ -336,9 +336,9 @@ def policies():
         'common': 'Same copied Alpine rootfs; private user/PID/mount/IPC/UTS/network namespaces; '
                   'UID/GID 0 inside; four devices; /tmp and /workspace writable; cleared environment. '
                   'CPU/memory/swap/PID caps are mandatory; no silently weakened fallback.',
-        'wisp': 'Native per-run disk overlay and cgroup; capabilities removed, no_new_privs, '
-                'seccomp denylist and Landlock required. Supervisor is outside the resource cgroup. '
-                'Loopback stays down. Native wall timeout includes setup.',
+        'wisp': 'Native per-run bounded tmpfs-backed overlay and cgroup; capabilities removed, '
+                'no_new_privs, seccomp denylist and Landlock required. Supervisor is outside the '
+                'resource cgroup. Loopback stays down. Native wall timeout includes setup.',
         'nsjail': 'Read-only base and tmpfs writable directories; no overlay. Default capability '
                   'removal, no_new_privs and rlimits; no custom seccomp policy or Landlock. '
                   'Loopback stays down. Harness cgroup includes supervisor and setup; '

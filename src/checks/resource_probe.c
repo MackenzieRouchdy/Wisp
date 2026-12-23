@@ -1,9 +1,11 @@
 // Bounded resource probes. Run only through the configured sandbox.
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -55,6 +57,43 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "cpu")) {
         volatile unsigned long value = 0;
         for (;;) value++;
+    }
+    if (!strcmp(argv[1], "disk")) {
+        int fd = open("/workspace/disk-fill", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return 3;
+        unsigned char buf[65536];
+        memset(buf, 0x5a, sizeof(buf));
+        size_t total = 0;
+        int limited = 0;
+        while (total < 8UL * 1024 * 1024) {
+            ssize_t n = write(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                limited = (errno == ENOSPC);
+                break;
+            }
+            if (n == 0) break;
+            total += (size_t)n;
+        }
+        close(fd);
+        printf("disk_limit_reached=%d bytes_written=%zu\n", limited, total);
+        return (limited && total > 0 && total <= 2UL * 1024 * 1024) ? 0 : 1;
+    }
+    if (!strcmp(argv[1], "inodes")) {
+        if (mkdir("/workspace/inode-dir", 0700) != 0) return 3;
+        int created = 0, limited = 0;
+        char path[64];
+        for (; created < 128; created++) {
+            snprintf(path, sizeof(path), "/workspace/inode-dir/f-%d", created);
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) {
+                limited = (errno == ENOSPC);
+                break;
+            }
+            close(fd);
+        }
+        printf("inode_limit_reached=%d files_created=%d\n", limited, created);
+        return (limited && created > 0 && created < 128) ? 0 : 1;
     }
     return 2;
 }

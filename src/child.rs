@@ -5,7 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
             fs::FileTypeExt,
             process::{CommandExt, ExitStatusExt},
@@ -18,6 +18,10 @@ use std::{
 pub struct Spec<'a> {
     pub rootfs: &'a Path,
     pub run_dir: &'a Path,
+    pub has_inputs: bool,
+    pub disk: u64,
+    pub disk_inodes: u64,
+    pub export_upper: bool,
     pub parent_network: &'a Path,
     pub writable: &'a [PathBuf],
     pub check: bool,
@@ -65,13 +69,22 @@ fn write_byte(fd: i32, byte: u8) -> io::Result<()> {
 
 /// Fork the namespace helper from the single-threaded supervisor, join the
 /// sandbox cgroup before unsharing namespaces and writing UID/GID maps, then
-/// fork PID 1 to mount the overlay, apply hardening, and exec the workload.
-/// Eliminates both the external `unshare` binary and re-execing `wisp`.
-pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<i32, String> {
+/// fork PID 1 to mount the bounded tmpfs-backed overlay, apply hardening, and
+/// exec the workload. Eliminates both external `unshare` and re-execing `wisp`.
+/// When `spec.export_upper` is true, returns the supervisor end of the UNIX
+/// socketpair over which PID 1 sends an `O_DIRECTORY` FD to the overlay upper.
+pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<(i32, Option<OwnedFd>), String> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     let (cg_ready_r, cg_ready_w) =
         sys::pipe_cloexec().map_err(|e| format!("create cgroup sync pipe: {e}"))?;
+    let (upper_parent, upper_child) = if spec.export_upper {
+        let (p, c) = sys::socketpair_cloexec()
+            .map_err(|e| format!("create overlay export socketpair: {e}"))?;
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
     let parent_pid = unsafe { sys::getpid() };
     let helper_pid = unsafe { sys::fork() };
     if helper_pid < 0 {
@@ -79,15 +92,18 @@ pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<i32, String> 
     }
     if helper_pid == 0 {
         drop(cg_ready_r);
-        run_helper(spec, parent_pid, cgroup_procs, cg_ready_w);
+        drop(upper_parent);
+        run_helper(spec, parent_pid, cgroup_procs, cg_ready_w, upper_child);
     }
     drop(cgroup_procs);
     drop(cg_ready_w);
+    drop(upper_child);
     let synced = read_byte(cg_ready_r.as_raw_fd());
     drop(cg_ready_r);
     match synced {
-        Ok(Some(b'O')) => Ok(helper_pid),
+        Ok(Some(b'O')) => Ok((helper_pid, upper_parent)),
         _ => {
+            drop(upper_parent);
             let _ = sys::waitpid_checked(helper_pid, 0);
             Err("cannot assign child to cgroup before namespace setup".into())
         }
@@ -98,7 +114,8 @@ fn run_helper(
     spec: &Spec<'_>,
     parent_pid: i32,
     cgroup_procs: File,
-    cg_ready_w: std::os::fd::OwnedFd,
+    cg_ready_w: OwnedFd,
+    upper_child: Option<OwnedFd>,
 ) -> ! {
     // Arm SIGKILL on supervisor death and confirm parent did not die before prctl.
     if unsafe { sys::prctl(1, 9_u64, 0_u64, 0_u64, 0_u64) } < 0
@@ -119,10 +136,26 @@ fn run_helper(
     drop(cg_ready_w);
     // Close all parent-only descriptors (including RunRecord flock and signal
     // pipes) and any extra inherited FDs before unsharing namespaces.
-    if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 3_u32, u32::MAX, 0_u32) } < 0 {
-        eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
-        unsafe { sys::_exit(125) };
-    }
+    let upper_child = match upper_child {
+        Some(sock) => {
+            let Ok(moved) = sys::move_fd_cloexec(sock, 3) else {
+                eprintln!("wisp: prepare overlay export socket: {}", io::Error::last_os_error());
+                unsafe { sys::_exit(125) };
+            };
+            if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 4_u32, u32::MAX, 0_u32) } < 0 {
+                eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
+                unsafe { sys::_exit(125) };
+            }
+            Some(moved)
+        }
+        None => {
+            if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 3_u32, u32::MAX, 0_u32) } < 0 {
+                eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
+                unsafe { sys::_exit(125) };
+            }
+            None
+        }
+    };
 
     let uid = unsafe { sys::geteuid() };
     let gid = unsafe { sys::getegid() };
@@ -171,7 +204,7 @@ fn run_helper(
             unsafe { sys::_exit(125) };
         }
         drop(go_r);
-        match setup_and_exec(spec) {
+        match setup_and_exec(spec, upper_child) {
             Ok(()) => unsafe { sys::_exit(0) },
             Err(error) => {
                 eprintln!("wisp: child setup: {error}");
@@ -180,6 +213,7 @@ fn run_helper(
         }
     }
 
+    drop(upper_child);
     drop(ready_w);
     drop(go_r);
     if matches!(read_byte(ready_r.as_raw_fd()), Ok(Some(b'R'))) {
@@ -210,7 +244,7 @@ fn write_id_maps(uid: u32, gid: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn setup_and_exec(spec: &Spec<'_>) -> Result<(), String> {
+fn setup_and_exec(spec: &Spec<'_>, upper_sock: Option<OwnedFd>) -> Result<(), String> {
     if unsafe { sys::getpid() } != 1 {
         return Err("internal setup must run as PID 1 in a fresh PID namespace".into());
     }
@@ -223,14 +257,89 @@ fn setup_and_exec(spec: &Spec<'_>) -> Result<(), String> {
     // process continues running across pivot_root without a libc in the rootfs.
     sys::mount_fs(None, Path::new("/"), None, (1 << 18) | 16384, None)?;
     let lower = spec.run_dir.join("lower");
+    let scratch = spec.run_dir.join("scratch");
     let merged = spec.run_dir.join("merged");
     sys::mount_fs(Some(spec.rootfs.as_os_str()), &lower, None, 4096, None)?;
     sys::make_bind_readonly(&lower)?;
+
+    // Back the overlay upper and work directories with a size- and inode-capped
+    // tmpfs inside this mount namespace so all writable paths share one strict
+    // disk quota, pages are charged to the sandbox cgroup, and nothing untrusted
+    // is written to host /tmp. Keep exec enabled so scripts/binaries in /tmp or
+    // /workspace can run while enforcing nosuid and nodev.
+    let scratch_opts = format!("size={},nr_inodes={},mode=700", spec.disk, spec.disk_inodes);
+    sys::mount_fs(Some("tmpfs".as_ref()), &scratch, Some("tmpfs"), 2 | 4, Some(&scratch_opts))?;
+    let scratch_fd = sys::openat_fd(
+        None,
+        scratch.as_os_str(),
+        sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
+        0,
+    )
+    .map_err(|e| format!("open scratch tmpfs for verification: {e}"))?;
+    let st = sys::fstatfs_fd(scratch_fd.as_fd())
+        .map_err(|e| format!("verify scratch tmpfs limits: {e}"))?;
+    drop(scratch_fd);
+    if st.f_type != sys::TMPFS_MAGIC {
+        return Err(format!(
+            "scratch mount is not tmpfs (magic {:#x})",
+            st.f_type
+        ));
+    }
+    let block_size = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else if st.f_bsize > 0 {
+        st.f_bsize as u64
+    } else {
+        return Err("scratch tmpfs reported zero block size".into());
+    };
+    let actual_bytes = st
+        .f_blocks
+        .checked_mul(block_size)
+        .ok_or("scratch tmpfs size readback overflow")?;
+    if actual_bytes != spec.disk {
+        return Err(format!(
+            "scratch disk limit verification failed: requested {}, got {actual_bytes}",
+            spec.disk
+        ));
+    }
+    if st.f_files != spec.disk_inodes {
+        return Err(format!(
+            "scratch inode limit verification failed: requested {}, got {}",
+            spec.disk_inodes, st.f_files
+        ));
+    }
+
+    let upper = scratch.join("upper");
+    let work = scratch.join("work");
+    contextual(fs::create_dir(&upper), "prepare overlay upper directory")?;
+    contextual(fs::create_dir(&work), "prepare overlay work directory")?;
+    if let Some(sock) = upper_sock {
+        let upper_fd = sys::openat_fd(
+            None,
+            upper.as_os_str(),
+            sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|e| format!("open overlay upper for export: {e}"))?;
+        sys::send_fd(sock.as_fd(), upper_fd.as_fd())
+            .map_err(|e| format!("send overlay upper descriptor to supervisor: {e}"))?;
+        drop(upper_fd);
+        drop(sock);
+    }
+
+    let lowerdir = if spec.has_inputs {
+        format!(
+            "{}:{}",
+            spec.run_dir.join("inputs").display(),
+            lower.display()
+        )
+    } else {
+        format!("{}", lower.display())
+    };
     let options = format!(
-        "userxattr,lowerdir={},upperdir={},workdir={}",
-        lower.display(),
-        spec.run_dir.join("upper").display(),
-        spec.run_dir.join("work").display()
+        "userxattr,lowerdir={lowerdir},upperdir={},workdir={}",
+        upper.display(),
+        work.display()
     );
     sys::mount_fs(Some("overlay".as_ref()), &merged, Some("overlay"), 0, Some(&options))?;
     // Procfs is mounted while the original procfs is still reachable.

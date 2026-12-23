@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 25 unit tests and 19 grouped kernel cases.
+A successful run currently reports 28 unit tests and 20 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -90,7 +90,8 @@ cargo test --bin wisp
 | PID exhaustion | At most 64 fork attempts reach a configured 16-task limit and increment PID-limit events |
 | Memory exhaustion | Bounded 128 MiB allocation under a 32 MiB cap produces cgroup OOM events |
 | CPU and timeout | CPU statistics report throttling; wall-clock timeout kills the group |
-| Missing/altered limits | Disabled controllers or kernel-rounded settings fail before a marker workload can run |
+| Scratch disk and inodes | Bounded writes under `--disk 2MiB` and file creation under `--disk-inodes 32` fail with `ENOSPC`; scripts in `/workspace` remain executable; read-only `--input` larger than `--disk` succeeds without consuming scratch quota |
+| Missing/altered limits | Disabled controllers or kernel-rounded settings (`--memory 1`, `--disk 1`) fail before a marker workload can run |
 | Setup failures | Missing writable directory or invalid device directory aborts and cleans prepared resources |
 | Missing hardening | Process-local test filters deny Landlock/seccomp installation; marker workload never runs |
 | Missing network namespace | Process-local filter denies `unshare(CLONE_NEWNET)`; marker workload never runs |

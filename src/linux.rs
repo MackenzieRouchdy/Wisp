@@ -1,5 +1,6 @@
-//! Linux UAPI used by the parent and single-threaded setup child. No code here
-//! runs in a post-fork callback: the child is a freshly exec'd copy of this executable.
+//! Linux UAPI used by the single-threaded supervisor and its forked namespace
+//! helper / PID 1 setup child. The supervisor must remain single-threaded before
+//! calling `child::spawn_native` so post-fork setup is safe without re-execing.
 use std::{ffi::{c_char, c_int, c_long, c_ulong, c_void, CString, OsStr, OsString}, io,
     os::{fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd}, unix::ffi::{OsStrExt, OsStringExt}},
     path::Path};
@@ -84,6 +85,13 @@ pub const CLONE_NEWIPC: c_int = 0x0800_0000;
 pub const CLONE_NEWUSER: c_int = 0x1000_0000;
 pub const CLONE_NEWPID: c_int = 0x2000_0000;
 pub const CLONE_NEWNET: c_int = 0x4000_0000;
+pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+pub const AF_UNIX: c_int = 1;
+pub const SOCK_STREAM: c_int = 1;
+pub const SOCK_CLOEXEC: c_int = 0o2000000;
+pub const SOL_SOCKET: c_int = 1;
+pub const SCM_RIGHTS: c_int = 1;
+pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: c_int = 0o40000;
 #[cfg(target_arch = "x86_64")]
@@ -118,6 +126,11 @@ unsafe extern "C" {
     fn chmod(pathname: *const c_char, mode: u32) -> c_int;
     fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
     fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn socketpair(domain: c_int, kind: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+    fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int;
+    fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+    fn recvmsg(sockfd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+    fn fstatfs(fd: c_int, buf: *mut StatFs) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
@@ -129,6 +142,49 @@ pub struct PollFd {
     pub fd: c_int,
     pub events: i16,
     pub revents: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct StatFs {
+    pub f_type: i64,
+    pub f_bsize: i64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: i64,
+    pub f_frsize: i64,
+    pub f_flags: i64,
+    pub f_spare: [i64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoVec {
+    pub iov_base: *mut c_void,
+    pub iov_len: usize,
+}
+
+#[repr(C)]
+pub struct MsgHdr {
+    pub msg_name: *mut c_void,
+    pub msg_namelen: u32,
+    pub msg_iov: *mut IoVec,
+    pub msg_iovlen: usize,
+    pub msg_control: *mut c_void,
+    pub msg_controllen: usize,
+    pub msg_flags: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CMsgHdr {
+    pub cmsg_len: usize,
+    pub cmsg_level: c_int,
+    pub cmsg_type: c_int,
 }
 
 #[repr(C)]
@@ -357,5 +413,196 @@ pub fn poll_fds(fds: &mut [PollFd], timeout_ms: c_int) -> io::Result<usize> {
         Err(io::Error::last_os_error())
     } else {
         Ok(res as usize)
+    }
+}
+
+pub fn fstatfs_fd(fd: BorrowedFd<'_>) -> io::Result<StatFs> {
+    let mut buf = StatFs::default();
+    if unsafe { fstatfs(fd.as_raw_fd(), &mut buf) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(buf)
+    }
+}
+
+pub fn socketpair_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut sv = [0 as c_int; 2];
+    if unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) })
+    }
+}
+
+/// Move `fd` onto `target_fd` (atomically with `O_CLOEXEC`), closing the original
+/// descriptor if it differed from `target_fd`.
+pub fn move_fd_cloexec(fd: OwnedFd, target_fd: c_int) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() == target_fd {
+        return Ok(fd);
+    }
+    if unsafe { dup3(fd.as_raw_fd(), target_fd, O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(fd);
+    Ok(unsafe { OwnedFd::from_raw_fd(target_fd) })
+}
+
+#[repr(C)]
+union CMsgBuf {
+    hdr: CMsgHdr,
+    bytes: [u8; 24],
+}
+
+pub fn send_fd(sock: BorrowedFd<'_>, fd_to_send: BorrowedFd<'_>) -> io::Result<()> {
+    let mut marker = [b'U'; 1];
+    let mut iov = IoVec {
+        iov_base: marker.as_mut_ptr().cast(),
+        iov_len: marker.len(),
+    };
+    let cmsg_hdr_size = std::mem::size_of::<CMsgHdr>();
+    let cmsg_len = cmsg_hdr_size + std::mem::size_of::<c_int>();
+    let mut cbuf = CMsgBuf { bytes: [0; 24] };
+    unsafe {
+        cbuf.hdr = CMsgHdr {
+            cmsg_len,
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: SCM_RIGHTS,
+        };
+        let raw_fd = fd_to_send.as_raw_fd();
+        std::ptr::copy_nonoverlapping(
+            (&raw_fd as *const c_int).cast::<u8>(),
+            cbuf.bytes.as_mut_ptr().add(cmsg_hdr_size),
+            std::mem::size_of::<c_int>(),
+        );
+    }
+    let msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: unsafe { cbuf.bytes.as_mut_ptr().cast() },
+        msg_controllen: std::mem::size_of::<CMsgBuf>(),
+        msg_flags: 0,
+    };
+    loop {
+        let n = unsafe { sendmsg(sock.as_raw_fd(), &msg, 0) };
+        if n == 1 {
+            return Ok(());
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Err(io::Error::from_raw_os_error(5));
+    }
+}
+
+pub fn recv_fd(sock: BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> {
+    let mut marker = [0_u8; 1];
+    let mut iov = IoVec {
+        iov_base: marker.as_mut_ptr().cast(),
+        iov_len: marker.len(),
+    };
+    let cmsg_hdr_size = std::mem::size_of::<CMsgHdr>();
+    let expected_cmsg_len = cmsg_hdr_size + std::mem::size_of::<c_int>();
+    let mut cbuf = CMsgBuf { bytes: [0; 24] };
+    let mut msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: unsafe { cbuf.bytes.as_mut_ptr().cast() },
+        msg_controllen: std::mem::size_of::<CMsgBuf>(),
+        msg_flags: 0,
+    };
+    loop {
+        let n = unsafe { recvmsg(sock.as_raw_fd(), &mut msg, MSG_CMSG_CLOEXEC) };
+        if n == 0 {
+            return Ok(None);
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if msg.msg_controllen < expected_cmsg_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing SCM_RIGHTS descriptor in message",
+            ));
+        }
+        let hdr = unsafe { cbuf.hdr };
+        if hdr.cmsg_level != SOL_SOCKET
+            || hdr.cmsg_type != SCM_RIGHTS
+            || hdr.cmsg_len < expected_cmsg_len
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected control message while receiving descriptor",
+            ));
+        }
+        let mut raw_fd: c_int = -1;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cbuf.bytes.as_ptr().add(cmsg_hdr_size),
+                (&mut raw_fd as *mut c_int).cast::<u8>(),
+                std::mem::size_of::<c_int>(),
+            );
+        }
+        if raw_fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid file descriptor received",
+            ));
+        }
+        return Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd) }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn uapi_struct_sizes_match_linux_64bit() {
+        assert_eq!(std::mem::size_of::<StatFs>(), 120);
+        assert_eq!(std::mem::size_of::<IoVec>(), 16);
+        assert_eq!(std::mem::size_of::<MsgHdr>(), 56);
+        assert_eq!(std::mem::size_of::<CMsgHdr>(), 16);
+        assert_eq!(std::mem::size_of::<CMsgBuf>(), 24);
+    }
+
+    #[test]
+    fn scm_rights_roundtrip_and_eof() {
+        let (a, b) = socketpair_cloexec().unwrap();
+        let (pr, pw) = pipe_cloexec().unwrap();
+        send_fd(b.as_fd(), pr.as_fd()).unwrap();
+        drop(pr);
+        drop(b);
+
+        let received = recv_fd(a.as_fd()).unwrap().expect("expected fd");
+        assert!(recv_fd(a.as_fd()).unwrap().is_none(), "expected EOF after peer close");
+
+        let mut writer = std::fs::File::from(pw);
+        writer.write_all(b"ping").unwrap();
+        drop(writer);
+        let mut reader = std::fs::File::from(received);
+        let mut buf = String::new();
+        reader.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "ping");
+    }
+
+    #[test]
+    fn fstatfs_succeeds_on_tmp_dir() {
+        let fd = openat_fd(None, std::ffi::OsStr::new("/tmp"), O_RDONLY | O_DIRECTORY, 0).unwrap();
+        let st = fstatfs_fd(fd.as_fd()).unwrap();
+        assert!(st.f_bsize > 0);
     }
 }

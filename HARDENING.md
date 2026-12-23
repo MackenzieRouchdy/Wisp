@@ -20,7 +20,8 @@ and hardening and then exits without executing any rootfs program.
    namespace), completes a handshake confirming SIGKILL parent-death protection,
    and verifies isolated interfaces/routes before filesystem setup and again
    after hardening.
-4. The child mounts the read-only base, overlay, procfs, and minimal devices.
+4. The child mounts the read-only base, a size- and inode-bounded `tmpfs`
+   scratch layer (verified via `fstatfs`), overlayfs, procfs, and minimal devices.
 5. It pivots into the overlay and detaches the old host root.
 6. It rejects directory/socket descriptors in standard streams and closes all inherited
    descriptors above 2 using `close_range`.

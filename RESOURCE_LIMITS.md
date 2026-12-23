@@ -1,7 +1,7 @@
 # Configurable resource limits
 
-Every run enforces memory, swap, PID, CPU, and wall-clock limits. There is no
-fallback that runs a workload with missing limits.
+Every run enforces memory, swap, scratch disk bytes/inodes, PID, CPU, and
+wall-clock limits. There is no fallback that runs a workload with missing limits.
 
 ```sh
 cargo run -- --rootfs /path/to/alpine \
@@ -13,8 +13,10 @@ cargo run -- --rootfs /path/to/alpine \
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--memory` | `512MiB` | `memory.max`, including sandbox setup and descendants |
+| `--memory` | `512MiB` | `memory.max`, including sandbox setup, scratch `tmpfs`, and descendants |
 | `--swap` | `0` | Additional swap allowance via `memory.swap.max` |
+| `--disk` | `256MiB` | Scratch overlay `tmpfs` byte limit (`size=`), verified via `fstatfs` |
+| `--disk-inodes` | `16384` | Scratch overlay `tmpfs` inode limit (`nr_inodes=`), verified via `fstatfs` |
 | `--pids` | `128` | Processes and threads, including setup helpers |
 | `--cpu-percent` | `100` | CPU quota: 100 is one CPU; 50 is half a CPU |
 | `--timeout-ms` | `30000` | Elapsed time, including setup; expiry kills the whole cgroup |
@@ -29,13 +31,19 @@ cargo run -- --rootfs /path/to/alpine \
 | `--stats` | Off | Print memory peak, memory/PID events, and CPU counters to stderr |
 | `--recover` | Off | Reclaim orphaned cgroups and backing storage from crashed/`SIGKILL`ed runs |
 
-Memory and swap accept integer bytes or the case-sensitive suffixes `KiB`,
-`MiB`, and `GiB`. Use page-aligned memory values such as whole MiB: the runtime
-rejects limits whose kernel readback differs from the requested value. CPU
-percent accepts integers from 1 through 100000, using a 100 ms period. Timeouts
-range from 1 ms through one day. Other than swap, zero limits are rejected.
-Ancestor cgroups may impose stricter limits; a requested quota is an upper
-bound, not a reservation. Statistics include setup work.
+Memory, swap, and disk accept integer bytes or the case-sensitive suffixes
+`KiB`, `MiB`, and `GiB`. Use page-aligned memory and disk values such as whole
+MiB: the runtime rejects limits whose kernel readback (`memory.max` or
+`fstatfs` on the scratch `tmpfs`) differs from the requested value. Scratch
+writes are backed by an in-namespace `tmpfs` (`nosuid,nodev`) for the overlay's
+upper/work layers, so all writable paths share one byte and inode cap, scratch
+pages are also accounted under `memory.max`, and untrusted workload writes
+never land on host `/tmp`. Read-only `--input` files live in a separate lower
+overlay layer and do not consume the scratch `--disk` budget unless modified.
+CPU percent accepts integers from 1 through 100000, using a 100 ms period.
+Timeouts range from 1 ms through one day. Other than swap, zero limits are
+rejected. Ancestor cgroups may impose stricter limits; a requested quota is an
+upper bound, not a reservation. Statistics include setup work.
 
 ## Preflight
 
@@ -54,9 +62,10 @@ that group before any namespace or mount setup tool executes. A failed cgroup
 assignment aborts startup.
 
 The trusted Rust setup then exercises namespaces, the read-only base bind,
-overlayfs, private procfs, and the four device mounts, including device I/O. It
-requires `no_new_privs`, empty capability sets, seccomp, Landlock ABI >= 5, and
-an isolated network namespace with only a down loopback interface.
+the bounded `tmpfs` scratch mount (with `fstatfs` size/inode readback
+verification), overlayfs, private procfs, and the four device mounts, including
+device I/O. It requires `no_new_privs`, empty capability sets, seccomp, Landlock
+ABI >= 5, and an isolated network namespace with only a down loopback interface.
 Every normal run performs these checks before executing the requested command.
 `--check` performs the same setup and exits without executing a rootfs program.
 No external host setup utilities are required. See `HARDENING.md`
@@ -71,8 +80,10 @@ cgroup.
 No preflight can guarantee that the host remains unchanged afterward. Kernel
 failures during actual setup still abort execution. This is not a complete
 security boundary: network allowlists, broader security tests, and independent
-review are pending. Filesystem storage on disk is not capped by these resource limits.
-The parent itself is not subject to the per-sandbox limits.
+review are pending. Scratch writes are bounded in RAM/tmpfs by `--disk`,
+`--disk-inodes`, and `--memory`; host-staged `--input` copies and `--export`
+outputs (capped by `--max-export-bytes` and `--max-export-files`) still reside
+on host storage. The parent itself is not subject to the per-sandbox limits.
 Cleanup runs on completion, timeout, handled setup errors, and SIGINT/SIGTERM/
 SIGHUP interruption. Interruptions return 128 plus the signal number. SIGKILL
 cannot execute cleanup: the helper parent-death chain stops descendants on the
@@ -129,7 +140,7 @@ integration test and needs the same configuration. See `SECURITY_TESTS.md` for
 prerequisites, coverage, reports, and existing-delegation options.
 
 Exit statuses are the workload's status, `124` for timeout, `125` for wisp
-errors, `128 + signal` for handled interruption, and `2` for invalid CLI arguments. External utilities can report their own
-setup failure status. `--stats` prints to stderr; stdout remains the workload's.
+errors, `128 + signal` for handled interruption, and `2` for invalid CLI
+arguments. `--stats` prints to stderr; stdout remains the workload's.
 
 Kernel reference: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html

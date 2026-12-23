@@ -684,19 +684,14 @@ enum UpperLookup {
     Dir { fd: OwnedFd, mode: u32 },
 }
 
-fn lookup_in_upper(upper_root: &Path, components: &[OsString]) -> Result<UpperLookup, String> {
-    let mut dir_fd = sys::openat_fd(
-        None,
-        upper_root.as_os_str(),
-        sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
-        0,
-    )
-    .map_err(|e| format!("open overlay upper directory: {e}"))?;
+fn lookup_in_upper(upper_fd: BorrowedFd<'_>, components: &[OsString]) -> Result<UpperLookup, String> {
+    let mut owned_dir: Option<OwnedFd> = None;
 
     for (idx, part) in components.iter().enumerate() {
+        let cur_dir = owned_dir.as_ref().map_or(upper_fd, |fd| fd.as_fd());
         let is_last = idx + 1 == components.len();
         let entry_opath = match sys::openat_fd(
-            Some(dir_fd.as_fd()),
+            Some(cur_dir),
             part,
             sys::O_PATH | sys::O_NOFOLLOW,
             0,
@@ -741,13 +736,15 @@ fn lookup_in_upper(upper_root: &Path, components: &[OsString]) -> Result<UpperLo
                 sys::chmod_proc_fd(entry_opath.as_fd(), (mode & 0o777) | 0o700)
                     .map_err(|e| format!("--export: restore directory access: {e}"))?;
             }
-            dir_fd = sys::openat_fd(
-                Some(dir_fd.as_fd()),
-                part,
-                sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
-                0,
-            )
-            .map_err(|e| format!("--export: open sandbox directory: {e}"))?;
+            owned_dir = Some(
+                sys::openat_fd(
+                    Some(cur_dir),
+                    part,
+                    sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
+                    0,
+                )
+                .map_err(|e| format!("--export: open sandbox directory: {e}"))?,
+            );
         } else if ftype.is_file() {
             let mode = meta.mode();
             if (mode & 0o400) == 0 {
@@ -755,7 +752,7 @@ fn lookup_in_upper(upper_root: &Path, components: &[OsString]) -> Result<UpperLo
                     .map_err(|e| format!("--export: restore file read access: {e}"))?;
             }
             let file = File::from(
-                sys::openat_fd(Some(dir_fd.as_fd()), part, sys::O_RDONLY | sys::O_NOFOLLOW, 0)
+                sys::openat_fd(Some(cur_dir), part, sys::O_RDONLY | sys::O_NOFOLLOW, 0)
                     .map_err(|e| format!("--export: open sandbox file: {e}"))?,
             );
             if !file
@@ -776,7 +773,7 @@ fn lookup_in_upper(upper_root: &Path, components: &[OsString]) -> Result<UpperLo
                     .map_err(|e| format!("--export: restore directory access: {e}"))?;
             }
             let fd = sys::openat_fd(
-                Some(dir_fd.as_fd()),
+                Some(cur_dir),
                 part,
                 sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
                 0,
@@ -835,8 +832,9 @@ fn rollback_dest(export: &PreparedExport) {
 
 fn export_one(
     export: &PreparedExport,
-    upper_root: &Path,
+    upper_fd: BorrowedFd<'_>,
     rootfs: &Path,
+    inputs_dir: Option<&Path>,
     budget: &mut Budget,
     allow_missing: bool,
 ) -> Result<(), String> {
@@ -851,9 +849,11 @@ fn export_one(
     )
     .map_err(|e| format!("open --export parent directory {}: {e}", dest_parent.display()))?;
 
-    match lookup_in_upper(upper_root, &components)? {
+    match lookup_in_upper(upper_fd, &components)? {
         UpperLookup::Untouched => {
-            if rootfs_has_real_dir(rootfs, &components) {
+            if rootfs_has_real_dir(rootfs, &components)
+                || inputs_dir.is_some_and(|dir| rootfs_has_real_dir(dir, &components))
+            {
                 budget.take_entry()?;
                 if !export.preexisted_empty_dir {
                     sys::mkdirat_fd(dest_parent_fd.as_fd(), dest_name, 0o700).map_err(|e| {
@@ -969,8 +969,9 @@ fn export_one(
 
 pub fn export_all(
     exports: &[PreparedExport],
-    upper_root: &Path,
+    upper_fd: BorrowedFd<'_>,
     rootfs: &Path,
+    inputs_dir: Option<&Path>,
     limits: &ExportLimits,
     allow_missing: bool,
 ) -> Result<(), String> {
@@ -980,7 +981,7 @@ pub fn export_all(
     let mut budget = Budget::new(limits);
     let mut completed: Vec<&PreparedExport> = Vec::new();
     for export in exports {
-        if let Err(err) = export_one(export, upper_root, rootfs, &mut budget, allow_missing) {
+        if let Err(err) = export_one(export, upper_fd, rootfs, inputs_dir, &mut budget, allow_missing) {
             for prev in completed {
                 rollback_dest(prev);
             }
@@ -998,6 +999,23 @@ mod tests {
         os::unix::fs::symlink,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    fn export_from_path(
+        exports: &[PreparedExport],
+        upper_root: &Path,
+        rootfs: &Path,
+        limits: &ExportLimits,
+        allow_missing: bool,
+    ) -> Result<(), String> {
+        let fd = sys::openat_fd(
+            None,
+            upper_root.as_os_str(),
+            sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|e| format!("open test upper directory: {e}"))?;
+        export_all(exports, fd.as_fd(), rootfs, None, limits, allow_missing)
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1037,7 +1055,7 @@ mod tests {
             sandbox: "/workspace".into(),
         }];
         let prepared = validate_exports(&exports, &[], &rootfs).unwrap();
-        export_all(&prepared, &upper, &rootfs, &ExportLimits::default(), false).unwrap();
+        export_from_path(&prepared, &upper, &rootfs, &ExportLimits::default(), false).unwrap();
         assert_eq!(fs::read_to_string(dest.join("data.txt")).unwrap(), "hello");
         assert_eq!(
             fs::read_link(dest.join("sub/good-link")).unwrap(),
@@ -1059,7 +1077,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        assert!(export_all(&prepared, &upper_abs, &rootfs, &ExportLimits::default(), false).is_err());
+        assert!(export_from_path(&prepared, &upper_abs, &rootfs, &ExportLimits::default(), false).is_err());
         assert!(!dest_abs.exists());
 
         // Relative escape symlink must be rejected.
@@ -1072,7 +1090,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        assert!(export_all(&prepared, &upper_rel, &rootfs, &ExportLimits::default(), false).is_err());
+        assert!(export_from_path(&prepared, &upper_rel, &rootfs, &ExportLimits::default(), false).is_err());
         assert!(!dest_rel.exists());
 
         // Multi-hop symlink chain escape (a/sub -> .., a/escape -> sub/..) must be rejected!
@@ -1086,7 +1104,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        let err = export_all(&prepared, &upper_chain, &rootfs, &ExportLimits::default(), false)
+        let err = export_from_path(&prepared, &upper_chain, &rootfs, &ExportLimits::default(), false)
             .unwrap_err();
         assert!(err.contains("symlink chain"), "{err}");
         assert!(!dest_chain.exists());
@@ -1102,7 +1120,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        let err = export_all(&prepared, &upper_loop, &rootfs, &ExportLimits::default(), false)
+        let err = export_from_path(&prepared, &upper_loop, &rootfs, &ExportLimits::default(), false)
             .unwrap_err();
         assert!(err.contains("symlink loop"), "{err}");
         assert!(!dest_loop.exists());
@@ -1117,7 +1135,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        assert!(export_all(&prepared, &upper_top, &rootfs, &ExportLimits::default(), false).is_err());
+        assert!(export_from_path(&prepared, &upper_top, &rootfs, &ExportLimits::default(), false).is_err());
         assert!(!dest_top.exists());
     }
 
@@ -1140,7 +1158,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        let err = export_all(
+        let err = export_from_path(
             &prepared,
             &upper,
             &rootfs,
@@ -1157,7 +1175,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        let err = export_all(
+        let err = export_from_path(
             &prepared,
             &upper,
             &rootfs,
@@ -1174,7 +1192,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        export_all(
+        export_from_path(
             &prepared,
             &upper,
             &rootfs,
@@ -1264,7 +1282,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        assert!(export_all(&prepared, &upper, &rootfs, &ExportLimits::default(), true).is_err());
+        assert!(export_from_path(&prepared, &upper, &rootfs, &ExportLimits::default(), true).is_err());
         assert!(!dest_anc.exists());
 
         // FIFO inside export tree must be rejected and pre-existing empty dir rolled back cleanly.
@@ -1286,7 +1304,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        assert!(export_all(&prepared, &upper_fifo, &rootfs, &ExportLimits::default(), false).is_err());
+        assert!(export_from_path(&prepared, &upper_fifo, &rootfs, &ExportLimits::default(), false).is_err());
         assert!(!dest_first.exists(), "first export should roll back when second export fails");
         assert!(pre_empty.is_dir());
         assert_eq!(fs::read_dir(&pre_empty).unwrap().count(), 0);
@@ -1316,7 +1334,7 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        export_all(&prepared, &upper, &rootfs, &ExportLimits::default(), false).unwrap();
+        export_from_path(&prepared, &upper, &rootfs, &ExportLimits::default(), false).unwrap();
         assert!(dest_empty.is_dir());
         assert_eq!(fs::read_dir(&dest_empty).unwrap().count(), 0);
 
@@ -1327,9 +1345,9 @@ mod tests {
             &[],
             &rootfs,
         ).unwrap();
-        assert!(export_all(&prepared, &upper, &rootfs, &ExportLimits::default(), false).is_err());
+        assert!(export_from_path(&prepared, &upper, &rootfs, &ExportLimits::default(), false).is_err());
         assert!(!dest_missing.exists());
-        export_all(&prepared, &upper, &rootfs, &ExportLimits::default(), true).unwrap();
+        export_from_path(&prepared, &upper, &rootfs, &ExportLimits::default(), true).unwrap();
         assert!(!dest_missing.exists());
 
         // Whiteout xattr (user.overlay.whiteout) is skipped during dir export and treated as deleted.
@@ -1347,7 +1365,7 @@ mod tests {
                 &[],
                 &rootfs,
             ).unwrap();
-            export_all(&prepared, &upper, &rootfs, &ExportLimits::default(), false).unwrap();
+            export_from_path(&prepared, &upper, &rootfs, &ExportLimits::default(), false).unwrap();
             assert_eq!(fs::read_to_string(dest_ws.join("keep.txt")).unwrap(), "kept");
             assert!(!dest_ws.join("deleted.txt").exists());
 
@@ -1357,7 +1375,7 @@ mod tests {
                 &[],
                 &rootfs,
             ).unwrap();
-            assert!(export_all(&prepared_del, &upper, &rootfs, &ExportLimits::default(), false).is_err());
+            assert!(export_from_path(&prepared_del, &upper, &rootfs, &ExportLimits::default(), false).is_err());
             assert!(!dest_del.exists());
         }
     }

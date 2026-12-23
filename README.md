@@ -11,10 +11,13 @@ There are no published performance comparisons yet.
 ## What works
 
 - Rootless user, PID, mount, IPC, UTS, and network namespaces.
-- A read-only base rootfs plus a fresh overlay for each run; optional repeatable
-  `--input` staging and bounded post-exit `--export` artifact extraction.
+- A read-only base rootfs plus a fresh size- and inode-bounded `tmpfs`-backed
+  overlay for each run (`--disk`, `--disk-inodes`); optional repeatable
+  `--input` staging in a read-only lower layer and bounded post-exit `--export`
+  artifact extraction via a pinned upper directory descriptor.
 - Private `/proc` and four selected devices: null, zero, random, and urandom.
-- Configurable cgroup v2 memory/swap, CPU, and task limits, plus a wall-clock timeout.
+- Configurable cgroup v2 memory/swap, CPU, and task limits, scratch disk/inode
+  limits, and a wall-clock timeout.
 - Capability removal, locked privilege restoration, `no_new_privs`, seccomp BPF,
   and Landlock filesystem restrictions.
 - Default-deny networking, including checks for inherited socket access.
@@ -43,7 +46,7 @@ sequenceDiagram
     Child->>Child: Helper joins cgroup before setup
     Child->>Child: unshare(2): create namespaces<br/>and write UID/GID maps
     Child->>Child: Fork sandbox setup child as PID 1
-    Child->>Child: Mount overlayfs, private /proc<br/>and minimal /dev
+    Child->>Child: Mount bounded tmpfs scratch, overlayfs,<br/>private /proc, and minimal /dev
     Child->>Child: pivot_root and detach old host root
     Child->>Child: Close extra inherited file descriptors
     Child->>Child: Set no_new_privs and drop capabilities
@@ -109,16 +112,18 @@ wisp --rootfs /path/to/alpine \
   --net deny --stats -- /bin/sh -c 'cat /inputs/data > /workspace/result.txt'
 ```
 
-`--input HOST:SANDBOX` copies host files or directories into the run's fresh
-overlay before startup (without mutating the host source or base rootfs); inputs
+`--input HOST:SANDBOX` copies host files or directories into a disposable
+read-only lower overlay layer before startup (without mutating the host source,
+base rootfs, or consuming the workload's `--disk` quota unless modified); inputs
 placed outside writable paths are automatically read-only under Landlock.
 `--export SANDBOX:HOST` copies files or directories created or modified in the
-overlay out to a fresh or empty host destination after the sandbox cgroup is
-confirmed empty (including on non-zero exit and timeout, skipped on catchable
-signal interruption). Exports enforce `--max-export-bytes` (default `256MiB`)
-and `--max-export-files` (default `4096`), strip dangerous permission bits,
-skip overlay whiteouts, reject special files, and preserve only relative
-symlinks whose full resolution stays inside the exported tree.
+bounded `tmpfs` overlay upper layer out to a fresh or empty host destination
+after the sandbox cgroup is confirmed empty (including on non-zero exit and
+timeout, skipped on catchable signal interruption). Exports enforce
+`--max-export-bytes` (default `256MiB`) and `--max-export-files` (default
+`4096`), strip dangerous permission bits, skip overlay whiteouts, reject special
+files, and preserve only relative symlinks whose full resolution stays inside
+the exported tree.
 
 Writes are allowed under `/tmp` and `/workspace`. Use repeatable
 `--writable /sandbox/path` arguments to grant additional existing directories.
@@ -133,24 +138,26 @@ mode.
 
 ## Status and limits
 
-The current suite passes **25 unit tests and 19 grouped real-kernel cases** on
-ARM64 Linux. It covers resource exhaustion, selected forbidden syscalls, path
-restrictions, host file/proc visibility, input staging, bounded artifact export
-and symlink-escape rejection, networking, interruption, and crash recovery.
-Full coverage is documented rather than implied by the case count.
+The current suite passes **28 unit tests and 20 grouped real-kernel cases** on
+ARM64 Linux. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
+bytes and inodes), selected forbidden syscalls, path restrictions, host
+file/proc visibility, input staging, bounded artifact export and symlink-escape
+rejection, networking, interruption, and crash recovery. Full coverage is
+documented rather than implied by the case count.
 
 Wisp does not protect against Linux kernel vulnerabilities. It has not received
 an independent security review. The syscall profile is a denylist; Landlock
-covers selected filesystem operations, not every metadata change. Disk usage,
-all kernel resource pressure, and the supervisor's own resources are not fully
-bounded. The base rootfs and caller configuration are trusted. Do not deploy it
-as a boundary for hostile multi-tenant workloads based on these tests alone.
+covers selected filesystem operations, not every metadata change. All kernel
+resource pressure outside cgroup/tmpfs accounting and the supervisor's own
+resources are not fully bounded. The base rootfs and caller configuration are
+trusted. Do not deploy it as a boundary for hostile multi-tenant workloads based
+on these tests alone.
 
-OCI image import/configuration, live workspace bind mounts, disk quotas,
-network allowlists, and broad compatibility testing remain future work. The
-initial latency benchmark runner is available; broader runtime comparisons,
-memory/throughput measurements, and published performance results remain future
-work.
+OCI image import/configuration, live workspace bind mounts, persistent
+disk-backed quotas, network allowlists, and broad compatibility testing remain
+future work. The initial latency benchmark runner is available; broader runtime
+comparisons, memory/throughput measurements, and published performance results
+remain future work.
 
 ## Documentation
 

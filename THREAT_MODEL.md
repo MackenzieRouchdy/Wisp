@@ -42,9 +42,13 @@ file descriptors are closed.
   implemented.
 - Networking is deny-only. No DNS/hostname allowlist or proxy mode exists.
   Namespace isolation does not prohibit data flow through caller-supplied stdio.
-- Memory/swap/PID/CPU limits cover the child group, including setup. Disk storage,
-  parent memory/CPU, global kernel memory outside cgroup accounting, all I/O
-  pressure, and side channels are not comprehensively bounded.
+- Memory/swap/PID/CPU limits and scratch disk byte/inode limits cover the child
+  group, including setup. All sandbox writes go to an in-namespace `tmpfs`
+  (`size=`, `nr_inodes=`, verified via `fstatfs`) backing the overlay upper/work
+  layers, so workload writes cannot fill host `/tmp` and are also charged
+  against `memory.max`. Parent memory/CPU, host-staged `--input` storage, global
+  kernel memory outside cgroup accounting, all I/O pressure, and side channels
+  are not comprehensively bounded.
 - Catchable interruption (INT/TERM/HUP) uses parent cleanup. If the parent is
   SIGKILLed, its helper's parent-death chain stops descendants on the tested host;
   the setup child verifies that protection and seccomp prevents changing it.

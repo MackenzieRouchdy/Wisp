@@ -248,6 +248,19 @@ def run_checks(binary, base, parent):
             fields = dict(part.strip().split() for part in stats[len('cpu.stat: '):].split(';'))
             assert int(fields['nr_throttled']) > 0, stats
             passed('CPU quota throttles; timeout kills the group')
+            p = invoke(['/bin/resource-probe', 'disk'], flags=['--disk', '2MiB'])
+            assert 'disk_limit_reached=1' in p.stdout, p.stdout
+            p = invoke(['/bin/resource-probe', 'inodes'], flags=['--disk-inodes', '32'])
+            assert 'inode_limit_reached=1' in p.stdout, p.stdout
+            p = invoke(['/bin/sh', '-c', 'printf "#!/bin/sh\\necho exec-ok\\n" > /workspace/run.sh && chmod 700 /workspace/run.sh && /workspace/run.sh'],
+                       flags=['--disk', '2MiB'])
+            assert p.stdout.strip() == 'exec-ok', p.stdout
+            big_input = io_dir / 'big-input.bin'
+            big_input.write_bytes(b'x' * (2 * 1024 * 1024))
+            p = invoke(['/bin/sh', '-c', 'wc -c < /inputs/big.bin'],
+                       flags=['--disk', '1MiB', '--input', f'{big_input}:/inputs/big.bin'])
+            assert p.stdout.strip() == str(2 * 1024 * 1024), p.stdout
+            passed('bounded scratch disk bytes and inodes enforce ENOSPC without counting read-only inputs')
             # Missing controllers and kernel-rounded settings must fail closed.
             not_enabled = parent / 'test-no-controllers'
             not_enabled.mkdir()
@@ -261,6 +274,11 @@ def run_checks(binary, base, parent):
                 not_enabled.rmdir()
             p = suite.execute([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
                 '--memory', '1', '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
+                capture_output=True, text=True, timeout=8)
+            assert p.returncode == 125 and 'verification failed' in p.stderr, p.stderr
+            assert 'MUST_NOT_EXECUTE' not in p.stdout
+            p = suite.execute([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                '--disk', '1', '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
                 capture_output=True, text=True, timeout=8)
             assert p.returncode == 125 and 'verification failed' in p.stderr, p.stderr
             assert 'MUST_NOT_EXECUTE' not in p.stdout

@@ -84,7 +84,7 @@ Do not publish VM development measurements as bare-metal results.
 
 | Profile | Filesystem | Hardening | Resource accounting |
 | --- | --- | --- | --- |
-| Wisp | Native disk overlay, discarded on exit | Native capability removal, no_new_privs, seccomp, Landlock | Native per-run cgroup; host supervisor excluded |
+| Wisp | Native bounded tmpfs-backed overlay, discarded on exit | Native capability removal, no_new_privs, seccomp, Landlock | Native per-run cgroup; host supervisor excluded |
 | nsjail | Read-only base, tmpfs `/tmp` and `/workspace` | Default capability removal/no_new_privs and rlimits; no custom seccomp or Landlock | Harness cgroup includes supervisor and setup |
 | bubblewrap | Read-only base, tmpfs `/tmp` and `/workspace` | Capabilities dropped, bubblewrap no_new_privs; no custom seccomp or Landlock | Harness cgroup includes supervisor and setup |
 

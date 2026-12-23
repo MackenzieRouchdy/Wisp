@@ -12,7 +12,7 @@ use cli::{Action, Config, USAGE, parse_args};
 use std::{
     env, fs, io,
     os::{
-        fd::AsRawFd,
+        fd::{AsFd, AsRawFd},
         unix::{fs::DirBuilderExt, process::ExitStatusExt},
     },
     path::PathBuf,
@@ -33,15 +33,19 @@ fn generate_run_id() -> Result<String, String> {
 }
 
 impl RunDirectory {
-    fn create_at(path: PathBuf) -> Result<Self, String> {
+    fn create_at(path: PathBuf, with_inputs: bool) -> Result<Self, String> {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
             .map_err(|err| format!("cannot create run directory: {err}"))?;
         let directory = Self(path, true);
-        for name in ["lower", "upper", "work", "merged"] {
+        for name in ["lower", "scratch", "merged"] {
             fs::create_dir(directory.0.join(name))
                 .map_err(|err| format!("cannot prepare overlay directories: {err}"))?;
+        }
+        if with_inputs {
+            fs::create_dir(directory.0.join("inputs"))
+                .map_err(|err| format!("cannot prepare input staging directory: {err}"))?;
         }
         Ok(directory)
     }
@@ -49,7 +53,7 @@ impl RunDirectory {
     #[cfg(test)]
     fn create() -> Result<Self, String> {
         // Use /tmp so the overlay option paths contain no commas or colons.
-        Self::create_at(PathBuf::from("/tmp").join(generate_run_id()?))
+        Self::create_at(PathBuf::from("/tmp").join(generate_run_id()?), true)
     }
 
     fn cleanup(&self) -> Result<(), String> {
@@ -100,13 +104,17 @@ fn run(config: Config) -> Result<ExitStatus, String> {
     )?;
 
     let outcome = (|| -> Result<ExitStatus, String> {
-        let mut directory = RunDirectory::create_at(run_dir.clone())?;
-        artifacts::stage_inputs(
-            &config.inputs,
-            &directory.0.join("upper"),
-            &rootfs,
-            &config.writable,
-        )?;
+        let has_inputs = !config.inputs.is_empty();
+        let mut directory = RunDirectory::create_at(run_dir.clone(), has_inputs)?;
+        let inputs_dir = has_inputs.then(|| directory.0.join("inputs"));
+        if let Some(ref inputs_root) = inputs_dir {
+            artifacts::stage_inputs(
+                &config.inputs,
+                inputs_root,
+                &rootfs,
+                &config.writable,
+            )?;
+        }
         let group = cgroup::Cgroup::create_in(&cgroup_parent, &run_id, &config.limits)?;
         let parent_network = network::namespace_id()?;
         let membership = group.membership_file()?;
@@ -116,15 +124,20 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             directory.cleanup()?;
             return Ok(ExitStatus::from_raw((128 + signal) << 8));
         }
+        let export_upper = !config.check && !prepared_exports.is_empty();
         let spec = child::Spec {
             rootfs: &rootfs,
             run_dir: &directory.0,
+            has_inputs,
+            disk: config.limits.disk,
+            disk_inodes: config.limits.disk_inodes,
+            export_upper,
             parent_network: &parent_network,
             writable: &config.writable,
             check: config.check,
             command: &config.command,
         };
-        let helper_pid = child::spawn_native(&spec, membership)?;
+        let (helper_pid, upper_sock) = child::spawn_native(&spec, membership)?;
         directory.1 = false;
         let pidfd = linux::pidfd_open(helper_pid as u32)
             .map_err(|err| format!("cannot open pidfd for sandbox child: {err}"))?;
@@ -180,23 +193,44 @@ fn run(config: Config) -> Result<ExitStatus, String> {
         // exported artifacts or removing backing files.
         group.stop()?;
         directory.1 = true;
+        // Receive the pinned tmpfs upper_fd (if exports were requested) now that
+        // all sandbox processes are dead so the socket peer is guaranteed closed.
+        let upper_fd = if export_upper && !interrupted {
+            match upper_sock {
+                Some(sock) => linux::recv_fd(sock.as_fd())
+                    .map_err(|e| format!("receive overlay upper descriptor: {e}"))?,
+                None => None,
+            }
+        } else {
+            drop(upper_sock);
+            None
+        };
         let stats = if config.stats { Some(group.stats()) } else { None };
         group.cleanup()?;
         if !reaped {
             let _ = linux::waitpid_checked(helper_pid, 0);
         }
-        let export_result = if !config.check && !interrupted && !prepared_exports.is_empty() {
-            match &result {
-                Ok(status) => artifacts::export_all(
-                    &prepared_exports,
-                    &directory.0.join("upper"),
-                    &rootfs,
-                    &config.export_limits,
-                    !status.success(),
-                ),
-                Err(_) => Ok(()),
+        let export_result = if export_upper && !interrupted {
+            match (&result, upper_fd) {
+                (Ok(status), Some(fd)) => {
+                    let res = artifacts::export_all(
+                        &prepared_exports,
+                        fd.as_fd(),
+                        &rootfs,
+                        inputs_dir.as_deref(),
+                        &config.export_limits,
+                        !status.success(),
+                    );
+                    drop(fd);
+                    res
+                }
+                (Ok(status), None) if status.success() => {
+                    Err("overlay upper directory unavailable for export".into())
+                }
+                _ => Ok(()),
             }
         } else {
+            drop(upper_fd);
             Ok(())
         };
         directory.cleanup()?;
@@ -346,12 +380,12 @@ mod tests {
         let marker = outside.0.join("keep");
         fs::write(&marker, "unchanged").unwrap();
         let directory = RunDirectory::create().unwrap();
-        let upper = directory.0.join("upper");
-        symlink(&outside.0, upper.join("outside-link")).unwrap();
-        fs::create_dir(upper.join("locked")).unwrap();
-        fs::write(upper.join("locked/file"), "temporary").unwrap();
-        fs::set_permissions(upper.join("locked"), fs::Permissions::from_mode(0)).unwrap();
-        fs::set_permissions(directory.0.join("work"), fs::Permissions::from_mode(0)).unwrap();
+        let staged = directory.0.join("inputs");
+        symlink(&outside.0, staged.join("outside-link")).unwrap();
+        fs::create_dir(staged.join("locked")).unwrap();
+        fs::write(staged.join("locked/file"), "temporary").unwrap();
+        fs::set_permissions(staged.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(directory.0.join("scratch"), fs::Permissions::from_mode(0)).unwrap();
 
         directory.cleanup().unwrap();
         assert!(!directory.0.exists());

@@ -68,8 +68,8 @@ An inherited test filter prevents `unshare(CLONE_NEWNET)` and verifies that the
 workload is never executed and no temporary cgroup or overlay storage leaks.
 This failure injection affects only the test process tree.
 
-Allowlist/proxy modes are not implemented. Broad adversarial coverage, crash
-recovery, independent review, and x86-64 runtime validation remain pending.
+Allowlist/proxy modes are not implemented. Broad adversarial coverage,
+independent review, and x86-64 runtime validation remain pending.
 
 References: [network namespaces](https://man7.org/linux/man-pages/man7/network_namespaces.7.html),
 [VSOCK](https://man7.org/linux/man-pages/man7/vsock.7.html).
