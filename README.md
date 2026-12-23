@@ -19,6 +19,11 @@ x86-64 and ARM64 numbers remain future work.
 - `--export-rootfs DIR`: save the base rootfs plus a run's inputs and changes
   as a new rootfs folder, so a setup step (installing packages, for example)
   runs once and later sandboxes start from its result.
+- `wisp import`: unpack an OCI image that is already on disk (an OCI layout
+  from `skopeo`, or a `docker save` / `podman save` tar) into a plain rootfs
+  folder, with every layer digest checked and hostile layer entries refused or
+  dropped. `--image-config` then supplies the image's default env, working
+  directory and command. There is no registry client; see [Images](#images).
 - Private `/proc` and four selected devices: null, zero, random, and urandom.
 - Configurable cgroup v2 memory/swap, CPU, and task limits, scratch disk/inode
   limits, and a wall-clock timeout.
@@ -198,6 +203,94 @@ outbound access with `--net proxy --net-allow HOST[:PORT]` (supporting HTTP,
 HTTPS `CONNECT`, and SOCKS5, blocking private/loopback/metadata IPs by default
 unless `--net-allow-private` is passed).
 
+## Images
+
+Wisp does not pull images. Fetch one with a tool that already handles
+registries, authentication and TLS, then import it from disk. `--image` takes
+an OCI image layout directory, or a tar of one, or a `docker save` /
+`podman save` archive. When the input holds several images, choose one with
+`--ref` (the `org.opencontainers.image.ref.name` annotation or a `RepoTags`
+entry). The manifest for this host's architecture is chosen from a multi-arch
+index.
+
+```sh
+skopeo copy docker://docker.io/library/python:3.12-slim oci:./python-image:3.12-slim
+wisp import --image ./python-image --out ./python
+# or: docker save python:3.12-slim -o python.tar && wisp import --image python.tar --out ./python
+
+wisp --rootfs ./python/rootfs --image-config ./python/wisp-image.json \
+  -- python3 -c 'print("ready")'
+```
+
+`--out DIR` gets `DIR/rootfs` and `DIR/wisp-image.json`. Importing the same
+image (same config digest) to the same `DIR` again does nothing, so a script
+can always run the import first. A different image at an existing `DIR` is
+refused. The output is built under a private staging name and moved into
+place, so a failed import leaves nothing behind. `--json` prints a summary on
+stdout and `--report PATH` writes it to a file.
+
+Layers are untrusted input. Before unpacking, the size and sha256 digest of
+every blob is checked against its descriptor, and each layer's uncompressed
+content is checked against the config's `diff_ids`. While unpacking:
+
+- Entries with absolute paths or `..` are refused, and so is any entry that
+  would be written below a symlink, or a hardlink whose target is outside the
+  image or is not a regular file. Nothing is ever written through a link: the
+  whole import fails instead.
+- Device nodes and FIFOs are dropped and reported (stderr and
+  `dropped` in the summary). Set-id and sticky bits, extended attributes
+  (including file capabilities) and file ownership are not kept: everything
+  belongs to the caller, who is UID 0 inside the sandbox.
+- OCI whiteouts (`.wh.NAME`) and opaque directories (`.wh..wh..opq`) hide
+  content from earlier layers only.
+- `--max-rootfs-bytes` (default `4GiB`) and `--max-rootfs-files` (default
+  `200000`) bound the unpacked result, and `--max-image-bytes` (default `4GiB`)
+  bounds the stored layers, so a small compressed layer cannot fill the disk.
+- `/proc` and `/dev` are created as real directories if the image lacks them.
+
+Layers may be uncompressed or gzip-compressed. zstd layers are refused; convert
+them with `skopeo copy --dest-compress-format gzip`. Wisp's gzip and tar
+readers, SHA-256 and JSON parser are its own code, since it uses no crates.
+
+By default the import runs in the `wisp` process itself, as you, so Wisp's
+gzip, tar and JSON code reads the untrusted layers on the host. Add `--sandbox`
+to run that code inside a Wisp sandbox instead:
+
+```sh
+wisp import --sandbox --cgroup-parent /sys/fs/cgroup/path/to/delegated-group \
+  --image ./python-image --out ./python
+```
+
+Wisp then starts itself as a normal one-shot sandbox (`--net deny`, cgroup
+limits, seccomp, Landlock, no capabilities) whose rootfs is empty and whose only
+input is the image, staged read-only. Inside, the sandbox's workload runs Wisp's
+importer, so no extra binary or helper rootfs is needed. The result is collected
+with the `--export-rootfs` sanitizer, and the host checks the two small JSON
+files the sandbox wrote and rewrites `wisp-image.json` itself. The host never
+decompresses, untars or parses image content, so a bug in those parsers stays
+inside the sandbox. The output is the same as without `--sandbox`.
+
+The cost: `--sandbox` needs a delegated cgroup like any run, the image is copied
+into the run's staging area first, and the unpacked image sits in the sandbox's
+`tmpfs` (charged to its memory limit) before it is copied out. It is a little
+slower: about 1.75 s instead of 1.5 s for `python:3.12-slim` on the test VM.
+`--cgroup-parent`, `--state-dir`, `--memory`, `--disk` and `--timeout-ms` set
+the sandbox; the defaults are `--disk` = `--max-rootfs-bytes` + 64 MiB,
+`--memory` = `--disk` + 512 MiB, and 10 minutes. When `--out` already exists,
+the image's metadata is read in a sandbox too, to decide whether it is the same
+image.
+
+`--image-config FILE` works with one-shot runs, `wisp session` and `wisp start`.
+The image's `Env` entries come first, and each `--env` replaces the image value
+of the same name. Its `WorkingDir` is used unless `--workdir` is given. For a
+one-shot run with no command after `--`, Wisp runs the image's `Entrypoint`
+followed by its `Cmd`. Unlike `docker run`, a command given after `--` replaces
+both, so the command is always exactly what you typed. The image's `User` is
+ignored (Wisp maps a single UID, so commands run as UID 0 inside the sandbox
+with every capability removed); the import says so on stderr and records it as
+`user_ignored`. Treat an imported rootfs like any base rootfs: it is trusted
+once you pass it as `--rootfs`, so import only images you would run.
+
 ## Benchmarks and dataset validation
 
 All results below were measured on a **4-vCPU Apple Virtualization `aarch64`
@@ -250,12 +343,12 @@ no custom seccomp or Landlock. An `isolate` adapter is also implemented in
 
 ## Status and limits
 
-The current suite passes **41 unit tests and 25 grouped real-kernel cases** on
+The current suite passes **71 unit tests and 31 grouped real-kernel cases** on
 ARM64 and x86-64 Linux VMs. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
 bytes and inodes), selected forbidden syscalls, path restrictions, `--readonly`
 bind mounts, `--allow-cmd` Landlock `EXECUTE` enforcement, host file/proc
 visibility, workdir/env/JSON reporting, input staging, bounded artifact export
-and symlink-escape rejection, deny-mode and host-mediated proxy networking,
+and symlink-escape rejection, OCI image import with hostile and tampered layers, deny-mode and host-mediated proxy networking,
 interactive `wisp session` and detached `wisp start`/`exec`/`stop` sessions
 with `--eval-mode each|end` (`fresh` and `same` sandboxes), interruption, and
 crash recovery. Full coverage is documented rather than implied by the case
@@ -269,7 +362,7 @@ resources are not fully bounded. The base rootfs and caller configuration are
 trusted. Do not deploy it as a boundary for hostile multi-tenant workloads based
 on these tests alone.
 
-OCI image import/configuration, live workspace bind mounts, persistent
+Registry pulls, image builds, zstd layers, image `User` handling, live workspace bind mounts, persistent
 disk-backed quotas, and bare-metal x86-64/ARM64 benchmark comparisons (including
 `nsjail`, `isolate`, Docker, and `gVisor`) remain future work.
 

@@ -155,6 +155,7 @@ unsafe extern "C" {
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
     fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: u32) -> c_int;
     fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int;
+    fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_int) -> c_int;
     fn readlinkat(dirfd: c_int, pathname: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
     fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
     fn flock(fd: c_int, operation: c_int) -> c_int;
@@ -330,6 +331,20 @@ pub fn symlinkat_fd(target: &OsStr, dir: BorrowedFd<'_>, link_name: &OsStr) -> i
     let name_c = CString::new(link_name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     if unsafe { symlinkat(target_c.as_ptr(), dir.as_raw_fd(), name_c.as_ptr()) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `linkat(2)` without `AT_SYMLINK_FOLLOW`: a symlink at `old` is linked
+/// itself, never followed.
+pub fn linkat_fd(old_dir: BorrowedFd<'_>, old: &OsStr, new_dir: BorrowedFd<'_>, new: &OsStr) -> io::Result<()> {
+    let old_c = CString::new(old.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let new_c = CString::new(new.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    if unsafe { linkat(old_dir.as_raw_fd(), old_c.as_ptr(), new_dir.as_raw_fd(), new_c.as_ptr(), 0) } < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

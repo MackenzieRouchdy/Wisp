@@ -18,7 +18,14 @@ The caller, wisp and its dependencies, unpacked base rootfs, host kernel and
 administrator, and delegation setup are trusted. A rootfs produced by
 `--export-rootfs` is written by a workload: it becomes trusted only because the
 caller chooses to pass it as `--rootfs`, and it is only as trustworthy as the
-run that produced it (use a narrow `--net-allow` for setup runs). The base must not contain
+run that produced it (use a narrow `--net-allow` for setup runs). Image
+layers given to `wisp import` are untrusted input to the importer, which runs
+as the caller on the host unless `--sandbox` is given: it checks every blob's digest, never
+writes through a symlink or links outside the output, refuses absolute and `..`
+paths, drops device nodes and FIFOs, strips set-id bits and enforces size and
+entry limits. The digest checks show that the layers match the image's own
+manifest and config, not that the image is safe: an imported rootfs is trusted
+only because the caller passes it as `--rootfs`, like any other base. The base must not contain
 secrets and must not be modified concurrently. No protection is claimed against
 another hostile host process running as the same user. The runtime must not be
 used as a privileged setuid wisp. The caller controls arguments, writable
@@ -72,6 +79,14 @@ file descriptors are closed.
   kernel releases the lock on supervisor death (skipping live runs, verifying
   cgroup emptiness first, and validating recorded paths). Unkillable kernel tasks
   or host failures before running `wisp --recover` can still leave artifacts.
+- By default `wisp import` parses gzip, tar and JSON with Wisp's own code on
+  the host, outside any sandbox, so a bug there is a host-side bug. With
+  `--sandbox` that parsing runs in a `--net deny` Wisp sandbox; the host only
+  copies the image in, collects the output with the `--export-rootfs`
+  sanitizer and validates two small JSON files it then rewrites, so a
+  compromised importer can only produce a bad rootfs (which the image author
+  could do anyway). Either way, import only images from sources you trust
+  enough to run. Images are read from disk only.
 - There is no image registry/build service, OCI lifecycle conformance claim,
   broad image compatibility matrix, production security review, or published
   performance result yet.

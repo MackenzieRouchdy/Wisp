@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 41 unit tests and 25 grouped kernel cases.
+A successful run currently reports 71 unit tests and 31 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -92,6 +92,7 @@ cargo test --bin wisp
 | Input staging and export | Repeatable `--input` stages host files/dirs without mutating host sources (read-only outside writable paths); repeatable `--export` copies artifacts on normal exit, non-zero exit, and timeout, skips overlay whiteouts, sanitizes permissions, preserves safe relative symlinks, and skips export on `SIGTERM` |
 | Adversarial export | Absolute symlinks, relative escapes, multi-hop symlink chains, ancestor symlinks, FIFOs, sparse-file bombs (`--max-export-bytes`), and entry floods (`--max-export-files`) abort with full rollback |
 | Derived rootfs (`--export-rootfs`) | The new rootfs applies file changes, deletions and opaque directories, keeps symlinks verbatim without following them (host canary untouched), drops a planted FIFO with a stderr and JSON report, strips set-id bits, leaves the base rootfs unchanged and no partial output, boots as `--rootfs`, writes nothing after a failed command, and exports from a closed session |
+| Image import (`wisp import`) | An OCI layout built from the suite rootfs (gzip layers, a whiteout, a set-id file, a block device and a FIFO) imports with set-id bits stripped and devices dropped and reported, a repeat import reports `cached`, and the result boots with `--image-config` (image `Cmd`, `Env` and `WorkingDir` applied) with the hardening state intact. Layers that write through a symlink (in the same or an earlier layer), use `..` or absolute paths, hardlink outside the image, or whiteout through a symlink fail with nothing written (host canary untouched, link count unchanged); a 64 MiB zero-file layer stops at `--max-rootfs-bytes 16MiB`; a tampered blob fails its digest check. With `--sandbox`, the same image produces an identical rootfs and `wisp-image.json`, a repeat reports `cached`, hostile layers fail with the canary untouched, and no cgroup, storage or sandbox rootfs is left behind |
 | PID exhaustion | At most 64 fork attempts reach a configured 16-task limit and increment PID-limit events |
 | Memory exhaustion | Bounded 128 MiB allocation under a 32 MiB cap produces cgroup OOM events |
 | CPU and timeout | CPU statistics report throttling; wall-clock timeout kills the group |

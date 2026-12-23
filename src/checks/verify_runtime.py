@@ -1,7 +1,9 @@
 """Opt-in kernel checks; requires a delegated cgroup and a C compiler with static libc.
 Usage: python3 checks/verify_runtime.py BINARY ALPINE_ROOTFS CGROUP_PARENT
 """
+import gzip
 import hashlib
+import io
 import json
 import platform
 import select
@@ -15,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 
@@ -836,6 +839,135 @@ def run_checks(binary, base, parent):
             assert not suite.groups() and not suite.storage()
             passed('--export-rootfs builds a sanitized, bootable rootfs and writes nothing on failure')
 
+            # wisp import: an OCI layout made from the suite rootfs (gzip layers, a
+            # whiteout, a set-id file and devices) imports, boots with --image-config,
+            # and keeps every protection; hostile layers never write outside the output.
+            import_dir = Path(temporary) / 'import'
+            import_dir.mkdir()
+            import_canary = import_dir / 'canary'
+            import_canary.mkdir()
+            (import_canary / 'victim').write_text('keep')
+            arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]
+
+            def layer(*members):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode='w', format=tarfile.PAX_FORMAT) as tf:
+                    for item in members:
+                        if callable(item):
+                            item(tf)
+                            continue
+                        info, data = item
+                        info.mtime = 1700000000
+                        tf.addfile(info, io.BytesIO(data) if data is not None else None)
+                return buf.getvalue()
+
+            def entry(name, kind=tarfile.REGTYPE, data=b'', mode=0o644, link=''):
+                info = tarfile.TarInfo(name)
+                info.type, info.mode, info.linkname = kind, mode, link
+                info.size = len(data) if kind == tarfile.REGTYPE else 0
+                return info, (data if kind == tarfile.REGTYPE else None)
+
+            def make_image(name, layers, cmd=('/bin/sh',)):
+                image = import_dir / name
+                (image / 'blobs/sha256').mkdir(parents=True)
+                def blob(data):
+                    digest = hashlib.sha256(data).hexdigest()
+                    (image / 'blobs/sha256' / digest).write_bytes(data)
+                    return {'digest': 'sha256:' + digest, 'size': len(data)}
+                descs = [{'mediaType': 'application/vnd.oci.image.layer.v1.tar+gzip', **blob(gzip.compress(raw, mtime=0))}
+                         for raw in layers]
+                config = json.dumps({'architecture': arch, 'os': 'linux',
+                                     'config': {'Env': ['PATH=/usr/bin:/bin', 'FROM_IMAGE=yes'], 'WorkingDir': '/etc',
+                                                'Cmd': list(cmd), 'User': 'nobody'},
+                                     'rootfs': {'type': 'layers',
+                                                'diff_ids': ['sha256:' + hashlib.sha256(raw).hexdigest() for raw in layers]}}).encode()
+                manifest = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                                       'config': {'mediaType': 'application/vnd.oci.image.config.v1+json', **blob(config)},
+                                       'layers': descs}).encode()
+                (image / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
+                (image / 'index.json').write_text(json.dumps({'schemaVersion': 2, 'manifests': [
+                    {'mediaType': 'application/vnd.oci.image.manifest.v1+json', **blob(manifest)}]}))
+                return image
+
+            def run_import(image, out, *flags, expected=0):
+                p = subprocess.run([str(binary), 'import', '--image', str(image), '--out', str(out), '--json', *flags],
+                                   capture_output=True, text=True, timeout=60)
+                assert p.returncode == expected, (p.returncode, p.stdout, p.stderr)
+                assert not [n for n in os.listdir(import_dir) if 'wisp-partial' in n]
+                return p
+
+            base_layer = layer(lambda tf: tf.add(str(rootfs), arcname='.'))
+            upper_layer = layer(entry('etc/.wh.motd'), entry('etc/from-layer', data=b'layer2'),
+                                entry('dev/sda', tarfile.BLKTYPE), entry('run/fifo', tarfile.FIFOTYPE),
+                                entry('usr/local/bin/suid-tool', data=b's', mode=0o4755))
+            good = make_image('good', [base_layer, upper_layer])
+            imported = import_dir / 'good-out'
+            doc = json.loads(run_import(good, imported).stdout)
+            assert doc['status'] == 'imported' and doc['layers'] == 2 and doc['user_ignored'] == 'nobody', doc
+            assert {d['path'] for d in doc['dropped']['paths']} == {'/dev/sda', '/run/fifo'}, doc
+            new_root = imported / 'rootfs'
+            assert (new_root / 'usr/local/bin/suid-tool').stat().st_mode & 0o7777 == 0o755
+            assert (new_root / 'bin/setuid-probe').stat().st_mode & 0o7777 == 0o755
+            assert not (new_root / 'etc/motd').exists() and (new_root / 'etc/from-layer').read_text() == 'layer2'
+            assert json.loads(run_import(good, imported).stdout)['status'] == 'cached'
+            p = suite.execute(
+                [str(binary), '--rootfs', str(new_root), '--image-config', str(imported / 'wisp-image.json'),
+                 '--cgroup-parent', str(parent), '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16'],
+                input='cat from-layer; test ! -e motd; echo " $(pwd) $FROM_IMAGE"; /bin/security-probe state >&2\n',
+                capture_output=True, text=True, timeout=8)
+            assert p.returncode == 0 and p.stdout == 'layer2 /etc yes\n', (p.returncode, p.stdout, p.stderr)
+            assert not suite.groups() and not suite.storage()
+
+            hostile = {
+                'symlink-then-write': [layer(entry('escape', tarfile.SYMTYPE, link=str(import_canary)),
+                                             entry('escape/payload', data=b'evil'))],
+                'dotdot': [layer(entry('../../outside', data=b'evil'))],
+                'absolute': [layer(entry(str(import_canary / 'abs'), data=b'evil'))],
+                'hardlink-out': [layer(entry('hl', tarfile.LNKTYPE, link=str(import_canary / 'victim')))],
+                'hardlink-dotdot': [layer(entry('hl', tarfile.LNKTYPE, link='../canary/victim'))],
+                'whiteout-through-link': [layer(entry('lnk', tarfile.SYMTYPE, link=str(import_canary))),
+                                          layer(entry('lnk/.wh.victim'))],
+                'cross-layer-symlink': [layer(entry('lib', tarfile.SYMTYPE, link=str(import_canary))),
+                                        layer(entry('lib/payload', data=b'evil'))],
+            }
+            for name, layers in hostile.items():
+                out = import_dir / f'{name}-out'
+                p = run_import(make_image(name, layers), out, expected=125)
+                assert not out.exists(), name
+                assert json.loads(p.stdout or '{}') == {} and 'wisp: import:' in p.stderr, (name, p.stderr)
+            assert sorted(os.listdir(import_canary)) == ['victim'] and (import_canary / 'victim').read_text() == 'keep'
+            assert (import_canary / 'victim').stat().st_nlink == 1
+            assert not (import_dir / 'outside').exists() and not (Path(temporary) / 'outside').exists()
+            # --sandbox: the same import with parsing and unpacking inside a Wisp sandbox.
+            sandboxed = ['--sandbox', '--cgroup-parent', str(parent), '--state-dir', str(state_dir), '--timeout-ms', '60000']
+            sb_out = import_dir / 'good-sandboxed'
+            sb_doc = json.loads(run_import(make_image('good-sb', [base_layer, upper_layer]), sb_out, *sandboxed).stdout)
+            assert sb_doc['status'] == 'imported' and sb_doc['config_digest'] == doc['config_digest'], sb_doc
+            assert {d['path'] for d in sb_doc['dropped']['paths']} == {'/dev/sda', '/run/fifo'}, sb_doc
+            assert snapshot(sb_out / 'rootfs') == snapshot(new_root), 'sandboxed import differs from host import'
+            assert (sb_out / 'wisp-image.json').read_text() == (imported / 'wisp-image.json').read_text()
+            assert json.loads(run_import(make_image('good-sb2', [base_layer, upper_layer]), sb_out, *sandboxed).stdout)['status'] == 'cached'
+            assert not suite.groups() and not suite.storage()
+            for name in ['symlink-then-write', 'hardlink-out', 'whiteout-through-link']:
+                out = import_dir / f'{name}-sandboxed'
+                p = run_import(import_dir / name, out, *sandboxed, expected=125)
+                assert not out.exists() and 'wisp: import:' in p.stderr, (name, p.stderr)
+            assert sorted(os.listdir(import_canary)) == ['victim'] and (import_canary / 'victim').read_text() == 'keep'
+            assert not suite.groups() and not suite.storage()
+            assert not [n for n in os.listdir('/tmp') if n.startswith(f'wisp-import-root-')], 'sandbox rootfs leaked'
+            # A small compressed layer that unpacks past the size limit (a tar bomb).
+            bomb = make_image('bomb', [layer(entry('zeros', data=bytes(64 << 20)))])
+            p = run_import(bomb, import_dir / 'bomb-out', '--max-rootfs-bytes', '16MiB', expected=125)
+            assert '--max-rootfs-bytes' in p.stderr and not (import_dir / 'bomb-out').exists(), p.stderr
+            # Tampered blobs are refused before anything is unpacked.
+            blob_path = next(p for p in (good / 'blobs/sha256').iterdir() if p.stat().st_size == len(gzip.compress(upper_layer, mtime=0)))
+            tampered = bytearray(blob_path.read_bytes())
+            tampered[len(tampered) // 2] ^= 1
+            blob_path.write_bytes(bytes(tampered))
+            p = run_import(good, import_dir / 'tampered-out', expected=125)
+            assert 'digest' in p.stderr and not (import_dir / 'tampered-out').exists(), p.stderr
+            passed('wisp import unpacks OCI layers safely (in-process and --sandbox), boots with --image-config, and refuses hostile or tampered layers')
+
             # Detached `wisp start` / `wisp exec` / `wisp stop` with --eval-mode end (fresh + export)
             # and --eval-mode each (--eval-sandbox same).
             det_export = eval_dir / 'detached-answer.txt'
@@ -939,7 +1071,7 @@ def main():
               'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
               'rootfs': str(base), 'cgroup_parent': str(parent), 'cases': CASES}
     source = Path(__file__).resolve().parent.parent
-    files = [*source.glob('*.rs'), *source.joinpath('checks').glob('*.py'), *source.joinpath('checks').glob('*.c'), *source.joinpath('checks').glob('*.rs')]
+    files = [*source.glob('*.rs'), *source.joinpath('oci').glob('*.rs'), *source.joinpath('checks').glob('*.py'), *source.joinpath('checks').glob('*.c'), *source.joinpath('checks').glob('*.rs')]
     report['source_sha256'] = {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest()
                                for path in sorted(files)}
     started = time.monotonic()

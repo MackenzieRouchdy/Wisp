@@ -9,12 +9,12 @@ use crate::{
         normalize_sandbox_path,
     },
     eval::{self, EvalResult},
+    json::{JsonParser, JsonVal},
     linux as sys, network,
     proxy::ProxyServer,
     report, rootfs_export, signals, state,
 };
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsString,
     fs::{self, File},
@@ -710,6 +710,7 @@ impl SessionHost {
             readonly: &config.readonly,
             allow_exec: &allow_exec,
             check: false,
+            inprocess: false,
             command: &[],
         };
 
@@ -1397,7 +1398,7 @@ impl SessionHost {
                 match self.upper_fd.as_ref() {
                     Some(fd) => match rootfs_export::build(
                         dest,
-                        &self.rootfs,
+                        Some(&self.rootfs),
                         self.inputs_dir.as_deref(),
                         Some(fd.as_fd()),
                         &self.config.rootfs_limits,
@@ -1954,7 +1955,7 @@ pub fn run_stop_client(id: String, state_dir: Option<PathBuf>, json: bool) -> Re
 }
 
 // ---------------------------------------------------------------------------
-// Zero-dependency JSON Parser for `wisp session` input lines
+// `wisp session` input lines (parsed with crate::json)
 // ---------------------------------------------------------------------------
 
 enum SessionCommand {
@@ -1963,224 +1964,6 @@ enum SessionCommand {
         req: ExecRequest,
         stdin: Option<Vec<u8>>,
     },
-}
-
-#[derive(Debug, PartialEq)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonVal, String> {
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonVal::Str),
-            Some(b't') => self.expect_lit(b"true").map(|()| JsonVal::Bool(true)),
-            Some(b'f') => self.expect_lit(b"false").map(|()| JsonVal::Bool(false)),
-            Some(b'n') => self.expect_lit(b"null").map(|()| JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err("invalid JSON value".into()),
-        }
-    }
-
-    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
-        self.skip_ws();
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err("invalid JSON literal".into())
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        let start = self.pos;
-        let mut is_float = false;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
-        }
-        while self
-            .bytes
-            .get(self.pos)
-            .is_some_and(|b| b.is_ascii_digit())
-        {
-            self.pos += 1;
-        }
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            is_float = true;
-            self.pos += 1;
-            while self
-                .bytes
-                .get(self.pos)
-                .is_some_and(|b| b.is_ascii_digit())
-            {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            while self
-                .bytes
-                .get(self.pos)
-                .is_some_and(|b| b.is_ascii_digit())
-            {
-                self.pos += 1;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid JSON number")?;
-        if is_float {
-            s.parse::<f64>()
-                .map(JsonVal::Float)
-                .map_err(|_| "invalid JSON float".into())
-        } else {
-            s.parse::<i64>()
-                .map(JsonVal::Int)
-                .map_err(|_| "invalid JSON integer".into())
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err("expected JSON string".into());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or("unterminated JSON escape")?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        if self.pos + 4 > self.bytes.len() {
-                            return Err("truncated \\u escape".into());
-                        }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|_| "invalid \\u escape")?;
-                        let code =
-                            u32::from_str_radix(hex, 16).map_err(|_| "invalid \\u escape")?;
-                        self.pos += 4;
-                        let ch = char::from_u32(code).ok_or("invalid Unicode scalar in \\u")?;
-                        out.push(ch);
-                    }
-                    _ => return Err("unknown JSON escape sequence".into()),
-                }
-            } else if b < 0x20 {
-                return Err("unescaped control character in JSON string".into());
-            } else {
-                // Handle UTF-8 multi-byte characters directly from slice.
-                self.pos -= 1;
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string")?;
-                let ch = rest.chars().next().ok_or("unterminated JSON string")?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err("unterminated JSON string".into())
-    }
-
-    fn parse_array(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                _ => return Err("expected ',' or ']' in JSON array".into()),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(map));
-        }
-        loop {
-            let key = self.parse_string()?;
-            if self.peek() != Some(b':') {
-                return Err("expected ':' in JSON object".into());
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(map));
-                }
-                _ => return Err("expected ',' or '}' in JSON object".into()),
-            }
-        }
-    }
 }
 
 fn parse_session_json_line(line: &str, default_workdir: &Path) -> Result<SessionCommand, String> {

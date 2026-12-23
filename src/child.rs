@@ -37,6 +37,10 @@ pub struct Spec<'a> {
     pub readonly: &'a [PathBuf],
     pub allow_exec: &'a [PathBuf],
     pub check: bool,
+    /// Run Wisp's own sandboxed importer (`crate::oci::sandboxed_main`) as the
+    /// workload instead of executing `command[0]`: the forked workload keeps
+    /// running Wisp's code, under every restriction PID 1 already applied.
+    pub inprocess: bool,
     pub command: &'a [OsString],
 }
 
@@ -377,18 +381,16 @@ fn lock_down_pid1() -> Result<(), String> {
 /// the workload's status once it ends. PID 1 keeps its SIGKILL parent-death
 /// signal because it never execs or starts threads, so supervisor death always
 /// tears the namespace down, whatever the workload does to its own state.
-fn run_trusted_init(mut cmd: Command, program: &OsString) -> ! {
+fn run_trusted_init(start: impl FnOnce() -> i32) -> ! {
     let child = unsafe { sys::fork() };
     if child < 0 {
         eprintln!("wisp: fork workload: {}", io::Error::last_os_error());
         unsafe { sys::_exit(125) };
     }
     if child == 0 {
-        let error = cmd.exec();
-        // Match shell conventions without treating a missing workload as a
-        // setup failure. Exit directly via _exit so parent cleanup never runs.
-        eprintln!("wisp: cannot execute {program:?}: {error}");
-        unsafe { sys::_exit(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }) };
+        // Exit directly via _exit so parent cleanup never runs.
+        let code = start();
+        unsafe { sys::_exit(code) };
     }
     // Reap every child until the workload itself ends; orphans reparent here.
     let code = loop {
@@ -697,5 +699,16 @@ fn setup_and_exec(
     for entry in spec.env {
         cmd.env(&entry.key, &entry.value);
     }
-    run_trusted_init(cmd, &spec.command[0]);
+    if spec.inprocess {
+        let args = spec.command.to_vec();
+        run_trusted_init(move || crate::oci::sandboxed_main(&args));
+    }
+    let program = spec.command[0].clone();
+    run_trusted_init(move || {
+        let error = cmd.exec();
+        // Match shell conventions without treating a missing workload as a
+        // setup failure.
+        eprintln!("wisp: cannot execute {program:?}: {error}");
+        if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }
+    });
 }
