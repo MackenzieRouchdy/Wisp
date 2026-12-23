@@ -20,7 +20,7 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
   [python/README.md](python/README.md).
 - CI runs the SDK's unit tests on Python 3.11 and 3.14, and its integration
   tests against the real binary in the kernel security job on x86-64 and
-  ARM64.
+  ARM64, with both the runner's Python and Python 3.11.
 
 ## [0.2.0] - 2026-12-23
 
