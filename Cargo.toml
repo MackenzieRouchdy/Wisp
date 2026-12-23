@@ -6,6 +6,7 @@ rust-version = "1.85"
 description = "A rootless Linux sandbox for disposable command execution"
 repository = "https://github.com/MackenzieRouchdy/Wisp"
 readme = "README.md"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 

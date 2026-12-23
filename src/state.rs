@@ -496,7 +496,7 @@ mod tests {
         fs::create_dir_all(run_dir.join("upper/locked")).unwrap();
         fs::write(run_dir.join("upper/locked/file"), "temp").unwrap();
         symlink(&outside.0, run_dir.join("upper/outside-link")).unwrap();
-        fs::set_permissions(run_dir.join("upper/locked"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(run_dir.join("upper/locked"), fs::Permissions::from_mode(0o0)).unwrap();
 
         // While the lock is held, recovery must report active=1 and leave run_dir intact.
         let while_live = recover(Some(&state_dir.0)).unwrap();

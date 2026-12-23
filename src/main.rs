@@ -570,8 +570,8 @@ mod tests {
         symlink(&outside.0, staged.join("outside-link")).unwrap();
         fs::create_dir(staged.join("locked")).unwrap();
         fs::write(staged.join("locked/file"), "temporary").unwrap();
-        fs::set_permissions(staged.join("locked"), fs::Permissions::from_mode(0)).unwrap();
-        fs::set_permissions(directory.0.join("scratch"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(staged.join("locked"), fs::Permissions::from_mode(0o0)).unwrap();
+        fs::set_permissions(directory.0.join("scratch"), fs::Permissions::from_mode(0o0)).unwrap();
 
         directory.cleanup().unwrap();
         assert!(!directory.0.exists());
