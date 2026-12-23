@@ -20,7 +20,7 @@ cargo run -- --rootfs /path/to/alpine \
 | `--pids` | `128` | Processes and threads, including setup helpers |
 | `--cpu-percent` | `100` | CPU quota: 100 is one CPU; 50 is half a CPU |
 | `--timeout-ms` | `30000` | Elapsed time, including setup; expiry kills the whole cgroup |
-| `--cgroup-parent` | Current cgroup | Delegated directory where a per-run child cgroup is created |
+| `--cgroup-parent` | Current cgroup, else a systemd user scope | Delegated directory where a per-run child cgroup is created |
 | `--state-dir` | `$XDG_RUNTIME_DIR/wisp` or `/tmp/wisp-state-$UID` | Private `0700` directory storing `flock`-locked crash-recovery records |
 | `--writable` | `/tmp`, `/workspace` | Grant additional writable sandbox directories (repeatable) |
 | `--workdir` | `/` | Initial working directory inside the sandbox (must exist) |
@@ -97,16 +97,33 @@ touching live runs. If process termination cannot be confirmed, backing storage
 and the state record are retained rather than deleted.
 See `SECURITY_TESTS.md` and `THREAT_MODEL.md`.
 
+## Where the cgroup comes from
+
+A regular login shell's cgroup has no controllers enabled for children. The
+kernel also stops a process from joining a cgroup outside its own delegated
+subtree, so Wisp cannot simply create one elsewhere. Without `--cgroup-parent`:
+
+1. If the current cgroup has `cpu memory pids` in `cgroup.subtree_control`, Wisp
+   uses it.
+2. Otherwise Wisp calls the systemd user manager through `busctl` to start a
+   transient scope, `wisp-PID-TIME.scope`, that holds the `wisp` process. It
+   moves itself into a `manager` child, enables the controllers, and creates the
+   sandbox's cgroup next to it. systemd removes the scope when Wisp exits.
+3. If that fails, so does the run, with exit status 125. Limits are never
+   dropped. `wisp doctor` explains what is missing.
+
+The scope added about 5 ms per run on the development VM. A harness that starts
+many short sandboxes can avoid that with a session, or by passing
+`--cgroup-parent`.
+
+An explicitly supplied parent must be on `/sys/fs/cgroup`, have writable child
+cgroups, and have `cpu memory pids` enabled in `cgroup.subtree_control`. Wisp
+must also have permission to migrate its child from its current cgroup into that
+subtree. It never falls back to a scope when `--cgroup-parent` is given.
+
 ## Delegation on a systemd user session
 
-A regular login scope often does not delegate controllers. The Wisp runtime reports
-that condition instead of enabling controllers or changing the host's cgroup
-layout automatically. An explicitly supplied parent must be on `/sys/fs/cgroup`,
-have writable child cgroups, and have `cpu memory pids` enabled in
-`cgroup.subtree_control`. The Wisp runtime must also have permission to migrate its
-child from its current cgroup into that subtree.
-
-A transient user service is one way to establish a delegated environment. On
+To prepare a parent for many runs, start a transient user service. On
 systemd versions supporting controller-specific delegation:
 
 ```sh
@@ -127,7 +144,7 @@ systemd-run --user --wait --pipe --collect \
 The service's shell moves into `manager` before enabling controllers, satisfying
 the cgroup v2 rule that internal domain cgroups cannot contain processes. The
 user systemd manager must itself have the required controllers delegated by the
-host. This setup is not automatically performed by the Wisp runtime.
+host; `sudo wisp setup` arranges that where it is missing.
 
 ## Checks
 

@@ -13,6 +13,15 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
 ### Added
 
+- `wisp doctor`: tests everything Wisp needs from the host, starts a real
+  sandbox, and names the fix for each failure. `--json` prints a new `doctor`
+  object (see [PROTOCOL.md](PROTOCOL.md)).
+- `wisp setup`: lists the one-time host changes that need root (an AppArmor
+  profile for the `wisp` binary, cgroup delegation, a systemd user manager);
+  `sudo wisp setup` makes them.
+- Without `--cgroup-parent`, a run whose current cgroup is not delegated now
+  gets a transient systemd user scope. Before, it failed. If no scope is
+  available it still fails, and limits are never skipped.
 - `python/`: `wisp-sandbox`, a Python SDK (Python 3.11+, no dependencies) that
   drives the `wisp` binary through the interface in PROTOCOL.md: one-shot
   runs, sessions, detached sessions, image import, recovery, and a verified

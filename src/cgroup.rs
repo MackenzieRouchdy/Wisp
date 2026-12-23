@@ -1,4 +1,4 @@
-use crate::{cli::Limits, linux as sys};
+use crate::{cli::Limits, delegation, linux as sys};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -46,26 +46,37 @@ fn parse_kv_u64(text: &str, name: &str) -> Result<BTreeMap<String, u64>, String>
 
 pub struct Cgroup { path: PathBuf }
 
+/// The cgroup to create sandboxes in. Without an explicit parent this is the
+/// current cgroup if it is ready, else a new systemd scope this process joins.
 pub fn resolve_parent(parent: Option<&Path>) -> Result<PathBuf, String> {
-    let parent = match parent {
-        Some(path) => path.to_path_buf(),
-        None => {
-            let membership = fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("cannot detect cgroup v2: {e}"))?;
-            let relative = membership.lines().find_map(|s| s.strip_prefix("0::"))
-                .ok_or("cgroup v2 unified hierarchy is required")?;
-            Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'))
-        }
-    };
-    let parent = fs::canonicalize(&parent).map_err(|e| format!("cannot resolve cgroup parent {}: {e}", parent.display()))?;
+    find_parent(parent).map_err(|e| match parent {
+        Some(_) => e,
+        None => format!("{e}; run `wisp doctor` for the fix, or pass --cgroup-parent"),
+    })
+}
+
+/// `resolve_parent` without the advice, for `wisp doctor` itself.
+pub fn find_parent(parent: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = parent {
+        return usable_parent(path);
+    }
+    let current = delegation::current_cgroup()?;
+    usable_parent(&current).or_else(|_| {
+        delegation::enter_scope()
+            .and_then(|scope| usable_parent(&scope))
+            .map_err(|e| format!("cannot get a delegated cgroup: {e}"))
+    })
+}
+
+fn usable_parent(parent: &Path) -> Result<PathBuf, String> {
+    let parent = fs::canonicalize(parent).map_err(|e| format!("cannot resolve cgroup parent {}: {e}", parent.display()))?;
     if !parent.starts_with("/sys/fs/cgroup") {
         return Err("--cgroup-parent must be under the cgroup v2 mount /sys/fs/cgroup".into());
     }
     let enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))
         .map_err(|e| format!("cannot inspect delegated controllers: {e}"))?;
-    for required in ["cpu", "memory", "pids"] {
-        if !enabled.split_whitespace().any(|c| c == required) {
-            return Err(format!("{required} controller is not enabled for children of {}; use a delegated cgroup with cpu, memory and pids enabled", parent.display()));
-        }
+    if let Some(required) = delegation::missing_controllers(&enabled).first() {
+        return Err(format!("{required} controller is not enabled for children of {}; use a delegated cgroup with cpu, memory and pids enabled", parent.display()));
     }
     Ok(parent)
 }
