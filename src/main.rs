@@ -2,6 +2,7 @@ mod artifacts;
 mod cgroup;
 mod cli;
 mod child;
+mod eval;
 mod hardening;
 mod linux;
 mod network;
@@ -105,6 +106,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
     let mut collected_stats: Option<cgroup::CgroupStats> = None;
     let mut export_stats = artifacts::ExportStats::default();
     let mut network_stats = proxy::NetworkStats::default();
+    let mut eval_result: Option<eval::EvalResult> = None;
     let network_mode = config.network.mode_name();
 
     let run_result = (|| -> Result<ExitStatus, String> {
@@ -143,7 +145,8 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 directory.cleanup()?;
                 return Ok(ExitStatus::from_raw((128 + signal) << 8));
             }
-            let export_upper = !config.check && !prepared_exports.is_empty();
+            let export_upper =
+                !config.check && (!prepared_exports.is_empty() || config.eval.is_some());
             let net_proxy = config.network.is_proxy();
             let spec = child::Spec {
                 rootfs: &rootfs,
@@ -267,7 +270,25 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             if let Some(Ok(parsed)) = stats_res.as_ref() {
                 collected_stats = Some(parsed.clone());
             }
-            let export_result = if export_upper && interrupted_signal.is_none() {
+            if let Some(ref ev) = config.eval {
+                if !config.check && interrupted_signal.is_none() {
+                    eval_result = Some(eval::run_fresh_eval(
+                        ev,
+                        &rootfs,
+                        &cgroup_parent,
+                        config.state_dir.as_deref(),
+                        &config.limits,
+                        &config.inputs,
+                        inputs_dir.as_deref(),
+                        upper_fd.as_ref().map(|f| f.as_fd()),
+                        &config.export_limits,
+                    ));
+                }
+            }
+            let export_result = if !config.check
+                && !prepared_exports.is_empty()
+                && interrupted_signal.is_none()
+            {
                 match (&result, upper_fd) {
                     (Ok(status), Some(fd)) => {
                         let res = artifacts::export_all(
@@ -359,6 +380,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             exports: export_stats,
             network_mode,
             network: network_stats,
+            eval: eval_result.as_ref(),
         }
         .to_json();
         if config.stats_json {

@@ -34,6 +34,14 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --net-allow-private      Allow proxy connections to private/loopback/link-local IPs (default: blocked)\n\
   --max-net-bytes BYTES    Maximum total proxied bytes per run (default: 64MiB)\n\
   --max-net-conns COUNT    Maximum total proxied connections per run (default: 64)\n\
+  --eval-cmd PATH          Evaluator executable path inside sandbox\n\
+  --eval-arg ARG           Argument passed to --eval-cmd (repeatable)\n\
+  --eval-mode MODE         When to run evaluator: end (default) or each\n\
+  --eval-sandbox MODE      Where to run evaluator: fresh (default, clean --net deny sandbox) or same\n\
+  --eval-input HOST:SANDBOX Hidden test/file staged only into fresh evaluator sandbox (repeatable)\n\
+  --eval-path PATH         Sandbox path snapshotted into fresh evaluator (repeatable; default: /workspace)\n\
+  --eval-workdir PATH      Working directory for evaluator (default: --workdir)\n\
+  --eval-timeout-ms MS     Wall-clock limit per evaluator run (default: 10000)\n\
   --stats                  Print cgroup usage/events to stderr after exit\n\
   --stats-json             Print structured JSON run summary to stderr after exit\n\
   --report PATH            Write structured JSON run summary to PATH (refuses symlinks)\n\
@@ -96,6 +104,30 @@ pub struct EnvVar {
     pub value: OsString,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum EvalMode {
+    End,
+    Each,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum EvalSandbox {
+    Fresh,
+    Same,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct EvalConfig {
+    pub cmd: PathBuf,
+    pub args: Vec<OsString>,
+    pub mode: EvalMode,
+    pub sandbox: EvalSandbox,
+    pub inputs: Vec<Transfer>,
+    pub paths: Vec<PathBuf>,
+    pub workdir: PathBuf,
+    pub timeout: Duration,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Config {
     pub rootfs: PathBuf,
@@ -116,6 +148,7 @@ pub struct Config {
     pub exports: Vec<Transfer>,
     pub export_limits: ExportLimits,
     pub network: NetworkPolicy,
+    pub eval: Option<EvalConfig>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -265,13 +298,30 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut net_allow_private = false;
     let mut max_net_bytes: Option<u64> = None;
     let mut max_net_conns: Option<u64> = None;
+    let mut eval_cmd: Option<PathBuf> = None;
+    let mut eval_args: Vec<OsString> = Vec::new();
+    let mut eval_mode: Option<EvalMode> = None;
+    let mut eval_sandbox: Option<EvalSandbox> = None;
+    let mut eval_inputs: Vec<Transfer> = Vec::new();
+    let mut eval_paths: Vec<PathBuf> = Vec::new();
+    let mut eval_workdir: Option<PathBuf> = None;
+    let mut eval_timeout: Option<Duration> = None;
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
         if flag == "--" { saw_double_dash = true; command.extend(args); break; }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
         if !matches!(
             flag,
-            "--writable" | "--readonly" | "--allow-cmd" | "--input" | "--export" | "--env" | "--net-allow"
+            "--writable"
+                | "--readonly"
+                | "--allow-cmd"
+                | "--input"
+                | "--export"
+                | "--env"
+                | "--net-allow"
+                | "--eval-arg"
+                | "--eval-input"
+                | "--eval-path"
         ) && !seen.insert(flag.to_owned()) {
             return Err(format!("duplicate option {flag}"));
         }
@@ -285,7 +335,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             "--disk-inodes" | "--pids" | "--cpu-percent" | "--timeout-ms" | "--writable" |
             "--readonly" | "--allow-cmd" | "--workdir" | "--env" | "--report" |
             "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" |
-            "--net-allow" | "--max-net-bytes" | "--max-net-conns" => {
+            "--net-allow" | "--max-net-bytes" | "--max-net-conns" | "--eval-cmd" | "--eval-arg" |
+            "--eval-mode" | "--eval-sandbox" | "--eval-input" | "--eval-path" |
+            "--eval-workdir" | "--eval-timeout-ms" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
                 if value.is_empty() || value == "--" { return Err(format!("missing value for {flag}")); }
                 match flag {
@@ -378,6 +430,73 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                         if ms > 86_400_000 { return Err("--timeout-ms must be at most 86400000 (one day)".into()); }
                         limits.timeout = Duration::from_millis(ms);
                     }
+                    "--eval-cmd" => {
+                        eval_cmd = Some(normalize_sandbox_path(&PathBuf::from(value), flag)?);
+                    }
+                    "--eval-arg" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--eval-arg contains a NUL byte".into());
+                        }
+                        eval_args.push(value);
+                    }
+                    "--eval-mode" => {
+                        eval_mode = Some(match value.to_str() {
+                            Some("end") => EvalMode::End,
+                            Some("each") => EvalMode::Each,
+                            _ => return Err("--eval-mode supports only end or each".into()),
+                        });
+                    }
+                    "--eval-sandbox" => {
+                        eval_sandbox = Some(match value.to_str() {
+                            Some("fresh") => EvalSandbox::Fresh,
+                            Some("same") => EvalSandbox::Same,
+                            _ => return Err("--eval-sandbox supports only fresh or same".into()),
+                        });
+                    }
+                    "--eval-input" => {
+                        let (host, raw_sandbox) = split_pair(&value, flag, "HOST:SANDBOX")?;
+                        let sandbox = normalize_sandbox_path(&raw_sandbox, flag)?;
+                        if eval_inputs
+                            .iter()
+                            .any(|existing| paths_overlap(&existing.sandbox, &sandbox))
+                        {
+                            return Err(format!(
+                                "--eval-input sandbox path {} overlaps another --eval-input target",
+                                sandbox.display()
+                            ));
+                        }
+                        eval_inputs.push(Transfer { host, sandbox });
+                    }
+                    "--eval-path" => {
+                        let normalized = normalize_sandbox_path(&PathBuf::from(value), flag)?;
+                        if !eval_paths.contains(&normalized) {
+                            eval_paths.push(normalized);
+                        }
+                    }
+                    "--eval-workdir" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--eval-workdir path contains a NUL byte".into());
+                        }
+                        let path = PathBuf::from(value);
+                        if !path.is_absolute()
+                            || path.components().any(|c| matches!(c, Component::ParentDir))
+                        {
+                            return Err(
+                                "--eval-workdir must be an absolute sandbox path without .."
+                                    .into(),
+                            );
+                        }
+                        eval_workdir = Some(path);
+                    }
+                    "--eval-timeout-ms" => {
+                        let ms = number(&value, flag, false)?;
+                        if ms > 86_400_000 {
+                            return Err(
+                                "--eval-timeout-ms must be at most 86400000 (one day)".into()
+                            );
+                        }
+                        eval_timeout = Some(Duration::from_millis(ms));
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -402,6 +521,14 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             || net_mode.is_some()
             || !readonly.is_empty()
             || !allow_cmd.is_empty()
+            || eval_cmd.is_some()
+            || !eval_args.is_empty()
+            || eval_mode.is_some()
+            || eval_sandbox.is_some()
+            || !eval_inputs.is_empty()
+            || !eval_paths.is_empty()
+            || eval_workdir.is_some()
+            || eval_timeout.is_some()
             || writable.len() > 2
             || seen.iter().any(|f| f != "--recover" && f != "--state-dir");
         if disallowed {
@@ -440,6 +567,40 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         }
         _ => unreachable!(),
     };
+    let eval = if let Some(cmd) = eval_cmd {
+        let e_mode = eval_mode.unwrap_or(EvalMode::End);
+        let e_sandbox = eval_sandbox.unwrap_or(EvalSandbox::Fresh);
+        if e_sandbox == EvalSandbox::Same {
+            return Err("--eval-sandbox same requires a persistent session".into());
+        }
+        let paths = if eval_paths.is_empty() {
+            vec![PathBuf::from("/workspace")]
+        } else {
+            eval_paths
+        };
+        Some(EvalConfig {
+            cmd,
+            args: eval_args,
+            mode: e_mode,
+            sandbox: e_sandbox,
+            inputs: eval_inputs,
+            paths,
+            workdir: eval_workdir.unwrap_or_else(|| workdir.clone()),
+            timeout: eval_timeout.unwrap_or(Duration::from_secs(10)),
+        })
+    } else {
+        if !eval_args.is_empty()
+            || eval_mode.is_some()
+            || eval_sandbox.is_some()
+            || !eval_inputs.is_empty()
+            || !eval_paths.is_empty()
+            || eval_workdir.is_some()
+            || eval_timeout.is_some()
+        {
+            return Err("evaluator options require --eval-cmd".into());
+        }
+        None
+    };
     let rootfs = rootfs.ok_or("expected --rootfs <directory>")?;
     if check && !command.is_empty() { return Err("--check cannot be combined with a command".into()); }
     if !check && command.first().is_none_or(|arg| arg.is_empty()) {
@@ -467,6 +628,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         exports,
         export_limits,
         network,
+        eval,
     })))
 }
 
@@ -738,6 +900,54 @@ mod tests {
             vec!["--rootfs", "/base", "--allow-cmd", "relative", "--check"],
             vec!["--recover", "--readonly", "/workspace/tests"],
             vec!["--recover", "--allow-cmd", "/bin/echo"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_eval_options() {
+        let cfg = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--eval-cmd",
+            "/bin/sh",
+            "--eval-arg",
+            "-c",
+            "--eval-arg",
+            "exit 0",
+            "--eval-mode",
+            "end",
+            "--eval-sandbox",
+            "fresh",
+            "--eval-input",
+            "/host/hidden:/tests",
+            "--eval-path",
+            "/workspace/src",
+            "--eval-timeout-ms",
+            "2500",
+            "--check",
+        ]);
+        let ev = cfg.eval.unwrap();
+        assert_eq!(ev.cmd, PathBuf::from("/bin/sh"));
+        assert_eq!(ev.args, vec![OsString::from("-c"), OsString::from("exit 0")]);
+        assert_eq!(ev.mode, EvalMode::End);
+        assert_eq!(ev.sandbox, EvalSandbox::Fresh);
+        assert_eq!(ev.paths, vec![PathBuf::from("/workspace/src")]);
+        assert_eq!(ev.timeout, Duration::from_millis(2500));
+
+        for bad in [
+            vec!["--rootfs", "/base", "--eval-mode", "each", "--check"],
+            vec![
+                "--rootfs",
+                "/base",
+                "--eval-cmd",
+                "/bin/true",
+                "--eval-sandbox",
+                "same",
+                "--check",
+            ],
+            vec!["--recover", "--eval-cmd", "/bin/true"],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }

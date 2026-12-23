@@ -3,6 +3,7 @@ use crate::{
     artifacts::{ExportStats, PreparedExport},
     cgroup::CgroupStats,
     cli::Transfer,
+    eval::EvalResult,
     linux as sys,
     proxy::NetworkStats,
 };
@@ -155,6 +156,7 @@ pub struct RunReport<'a> {
     pub exports: ExportStats,
     pub network_mode: &'a str,
     pub network: NetworkStats,
+    pub eval: Option<&'a EvalResult>,
 }
 
 pub fn push_json_str(out: &mut String, s: &str) {
@@ -248,12 +250,17 @@ impl RunReport<'_> {
         push_json_str(&mut out, self.network_mode);
         let _ = write!(
             out,
-            ",\"connections_allowed\":{},\"connections_denied\":{},\"bytes_sent\":{},\"bytes_received\":{}}}}}",
+            ",\"connections_allowed\":{},\"connections_denied\":{},\"bytes_sent\":{},\"bytes_received\":{}}}",
             self.network.connections_allowed,
             self.network.connections_denied,
             self.network.bytes_sent,
             self.network.bytes_received
         );
+        if let Some(ev) = self.eval {
+            out.push_str(",\"eval\":");
+            ev.push_json(&mut out);
+        }
+        out.push('}');
         out
     }
 }
@@ -299,6 +306,7 @@ mod tests {
                 bytes_sent: 120,
                 bytes_received: 450,
             },
+            eval: None,
         };
         let json = rep.to_json();
         assert_eq!(

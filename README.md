@@ -31,10 +31,13 @@ There are no published performance comparisons yet.
 - Configurable `--workdir`, repeatable explicit `--env KEY=VALUE` (host env is
   never inherited), and machine-readable JSON run summaries via `--stats-json`
   or `--report PATH` (including OOM, timeout, signal, cgroup counters, network
-  totals, and export totals).
+  totals, export totals, and evaluator results).
 - Optional `--readonly PATH` kernel-enforced read-only bind mounts inside
   writable directories (e.g. `/workspace/tests`) and `--allow-cmd PATH`
   supervisor + Landlock `EXECUTE` restriction.
+- Built-in evaluator hooks (`--eval-cmd`, `--eval-mode end|each`,
+  `--eval-sandbox fresh|same`, `--eval-input`, `--eval-path`) to run grading
+  in a fresh `--net deny` sandbox with hidden tests.
 - One-command security checks with disposable fixtures and JSON reports.
 - A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
   results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
