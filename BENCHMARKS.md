@@ -83,3 +83,19 @@ harness on an Apple Virtualization `aarch64` Linux VM (not bare-metal claims):
   dropped to **1.874 ms p50** (`noop`, vs `bubblewrap` 2.267 ms) and
   **2.144 ms p50** (`workspace`, vs `bubblewrap` 2.808 ms), eliminating two
   `execve` hops and the `util-linux` runtime dependency.
+- **Bounded `tmpfs`-backed overlay scratch (`--disk` + `--disk-inodes` + `fstatfs` verification):**
+  Moved overlay `upper/` and `work/` onto an in-namespace size- and inode-capped
+  `tmpfs` (with `SCM_RIGHTS` `upper_fd` handoff only when `--export` is used).
+  In a clean-tree 500-iteration VM run on commit `748d380` (`--workload noop --workload workspace --seed 42`,
+  0/500 failures), Wisp recorded **1.865 ms p50 / 9.969 ms p95 / 13.450 ms p99**
+  (`noop`, vs `bubblewrap` 2.265 / 10.822 / 14.150 ms) and
+  **2.081 ms p50 / 10.998 ms p95 / 13.178 ms p99**
+  (`workspace`, vs `bubblewrap` 2.540 / 11.440 / 13.745 ms).
+
+Raw development-VM JSON snapshots for this progression are archived under
+`src/benchmarks/results/`:
+
+- [2026-12-21-baseline-1000.json](src/benchmarks/results/2026-12-21-baseline-1000.json)
+- [2026-12-22-event-poll-500.json](src/benchmarks/results/2026-12-22-event-poll-500.json)
+- [2026-12-22-native-ns-500.json](src/benchmarks/results/2026-12-22-native-ns-500.json)
+- [2026-12-22-bounded-disk-500.json](src/benchmarks/results/2026-12-22-bounded-disk-500.json)
