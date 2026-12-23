@@ -39,7 +39,9 @@ the case count is not a count of all possible attacks.
 Unavailable prerequisites or required protections cause a nonzero result.
 Python assertions must be enabled: `-O` and `PYTHONOPTIMIZE` are rejected.
 The suite does not run stress probes after a failed runtime preflight.
-ARM64 has been tested. x86-64 runtime validation remains pending.
+CI runs the suite on GitHub-hosted ARM64 and x86-64 VMs for every pull request
+and update to `main`; see `.github/workflows/ci.yml`. Bare-metal machines have
+not been tested.
 
 On systems without a suitable user systemd session, prepare delegation as
 explained in `RESOURCE_LIMITS.md` and run inside that delegated environment:

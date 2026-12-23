@@ -30,7 +30,8 @@ file descriptors are closed.
   VM; namespaces and filters do not provide that guarantee.
 - The seccomp profile is a selected syscall denylist. It is not exhaustive and
   requires review as kernels and workloads evolve. Alternative syscall ABIs are
-  rejected. ARM64 has runtime test coverage; x86-64 still needs validation.
+  rejected. ARM64 and x86-64 have runtime test
+  coverage on virtual machines; bare metal has not been tested.
 - Landlock handles filesystem operations through ABI 5. It does not make every
   metadata operation immutable. Rootfs files are readable; extra `--writable`
   grants intentionally broaden write access. Overlay changes are discarded

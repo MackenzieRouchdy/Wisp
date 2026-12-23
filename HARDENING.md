@@ -98,9 +98,9 @@ its namespace init's supervisor-death protection.
 This is a denylist, not a complete syscall allowlist or a proof against kernel
 bugs. New interfaces require review. The syscall numbers and structures are
 currently implemented for little-endian Linux ARM64 and x86-64; other targets
-fail compilation. Runtime checks have been performed on ARM64 only. The
-architecture-specific syscall tables need verification on real x86-64 hardware
-before claiming support there.
+fail compilation. CI runs the kernel suite on ARM64 and x86-64 VMs, which
+exercises selected denied syscalls on each architecture rather than every entry
+in the syscall tables. Bare-metal machines have not been tested.
 
 ## Checks and remaining work
 
@@ -117,7 +117,7 @@ without executing the workload. It changes no host-wide security settings.
 
 Default-deny network isolation (`--net deny`) and an opt-in host-mediated
 HTTP/HTTPS/SOCKS5 allowlist proxy (`--net proxy`) are enforced; see
-`NETWORKING.md`. Broader adversarial coverage, x86-64 runtime validation, and
+`NETWORKING.md`. Broader adversarial coverage, bare-metal validation, and
 independent review remain pending. Catchable signals and `SIGKILL` recovery via `wisp --recover`
 are tested; see `SECURITY_TESTS.md`. This is
 an experimental runtime, not a verified boundary for hostile multi-tenant use.

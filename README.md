@@ -93,7 +93,8 @@ Linux kernel.
 ## Build and check
 
 Requires Linux on ARM64 or x86-64 and Rust 1.85+ (zero external crates or host
-sandbox utilities). Real-kernel testing has been performed on ARM64 only.
+sandbox utilities). CI runs the real-kernel suite on GitHub-hosted ARM64 and
+x86-64 VMs; bare-metal machines have not been tested.
 
 ```sh
 cargo build --release
@@ -220,7 +221,7 @@ no custom seccomp or Landlock. An `isolate` adapter is also implemented in
 ## Status and limits
 
 The current suite passes **41 unit tests and 25 grouped real-kernel cases** on
-ARM64 Linux. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
+ARM64 and x86-64 Linux VMs. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
 bytes and inodes), selected forbidden syscalls, path restrictions, `--readonly`
 bind mounts, `--allow-cmd` Landlock `EXECUTE` enforcement, host file/proc
 visibility, workdir/env/JSON reporting, input staging, bounded artifact export

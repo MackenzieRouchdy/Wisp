@@ -29,7 +29,7 @@ def arguments():
 
 def require_environment(args):
     if sys.platform != 'linux' or platform.machine() not in ['aarch64', 'arm64', 'x86_64']:
-        raise RuntimeError('requires Linux ARM64 or x86-64; kernel execution has been validated on ARM64')
+        raise RuntimeError('requires Linux ARM64 or x86-64')
     if sys.flags.optimize:
         raise RuntimeError('do not use Python -O or PYTHONOPTIMIZE: assertions must be enabled')
     required = ['cc']
