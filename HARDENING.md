@@ -14,12 +14,15 @@ and hardening and then exits without executing any rootfs program.
 1. The parent installs catchable-signal handlers and configures a cgroup and
    temporary overlay directories.
 2. The forked helper requests SIGKILL if its parent dies, checks the parent PID to
-   cover the setup race, joins the cgroup, and closes inherited descriptors
+   cover the setup race, starts a new session (`setsid`) so nothing in the
+   sandbox shares the caller's process group, session, or controlling terminal,
+   joins the cgroup, and closes inherited descriptors
    above 2 before calling `unshare(2)` and writing `/proc/self/{setgroups,uid_map,gid_map}`.
 3. The helper forks PID 1 in the new namespaces (including a fresh network
    namespace), completes a handshake confirming SIGKILL parent-death protection,
    and verifies isolated interfaces/routes before filesystem setup and again
-   after hardening.
+   after hardening. PID 1 zeroes the argv and environment memory it inherited
+   from the supervisor, so `/proc/1/cmdline` and `/proc/1/environ` are empty.
 4. The child mounts the read-only base, a size- and inode-bounded `tmpfs`
    scratch layer (verified via `fstatfs`), overlayfs, procfs, and minimal devices.
 5. It pivots into the overlay and detaches the old host root.
@@ -31,7 +34,12 @@ and hardening and then exits without executing any rootfs program.
 9. It creates and enforces the Landlock filesystem ruleset.
 10. It installs and verifies seccomp, including an `unshare(0)` denial probe.
 11. It verifies SIGKILL parent-death protection, checks device I/O after
-    restriction, then executes the requested command.
+    restriction, and makes itself non-dumpable (`PR_SET_DUMPABLE 0`) so
+    sandboxed processes cannot open `/proc/1/{environ,fd,exe,mem}`.
+12. PID 1 stays a trusted init: it forks the requested command, reaps every
+    process, and when the command exits kills what is left and exits with the
+    command's status. PID 1 never execs or starts threads, so its SIGKILL
+    parent-death signal cannot be shed by anything the workload does.
 
 The child starts with a clean environment containing only a fixed `PATH` and
 `LANG=C`, plus any explicit `--env KEY=VALUE` overrides supplied by the caller
@@ -64,7 +72,8 @@ entrypoint dispatch and Landlock `EXECUTE` rights (removing `EXECUTE` from `/`
 and writable paths while permitting only the allowlisted binaries and ELF
 dynamic linkers `ld-*.so*`).
 
-In persistent session mode (`wisp session` / `wisp start`), PID 1 retains its
+In persistent session mode (`wisp session` / `wisp start`), PID 1 points its
+own standard streams at `/dev/null`, retains its
 internal `O_CLOEXEC` control socket on descriptor 3 across hardening and closes
 all descriptors above 2 (`close_range(3, MAX, 0)`) in every forked command
 child before `exec`, so sandboxed commands never see the control channel. After
@@ -92,8 +101,9 @@ compatibility-ABI calls, including x32 syscall numbers. Native `clone` permits
 normal processes/threads but rejects namespace flags. `clone3` returns `ENOSYS`
 so compatible libc implementations can fall back to `clone`. Socket families
 are limited to UNIX, IPv4, and IPv6; VSOCK, packet, and netlink sockets are denied.
-The filter also rejects `prctl(PR_SET_PDEATHSIG, ...)` so a workload cannot clear
-its namespace init's supervisor-death protection.
+The filter also rejects `prctl(PR_SET_PDEATHSIG, ...)`. The workload's own
+parent-death signal is not relied on: the trusted PID 1 holds it and never
+execs, and its death ends the whole PID namespace.
 
 This is a denylist, not a complete syscall allowlist or a proof against kernel
 bugs. New interfaces require review. The syscall numbers and structures are

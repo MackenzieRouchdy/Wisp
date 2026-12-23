@@ -29,7 +29,8 @@ static int state(void) {
     REQUIRE(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 2);
     int parent_death_signal = 0;
     REQUIRE(prctl(PR_GET_PDEATHSIG, &parent_death_signal, 0, 0, 0) == 0);
-    if (getpid() == 1) REQUIRE(parent_death_signal == SIGKILL);
+    // Wisp's own init is PID 1 and holds the parent-death signal; the workload never is.
+    REQUIRE(getpid() != 1);
     DENIED(prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0));
     for (int cap = 0; cap <= CAP_LAST_CAP; cap++) {
         REQUIRE(prctl(PR_CAPBSET_READ, cap, 0, 0, 0) == 0);
@@ -44,6 +45,10 @@ static int state(void) {
     return 0;
 }
 static void *thread_body(void *value) { return value; }
+static void *thread_exec(void *value) {
+    execl("/bin/resource-probe", "resource-probe", "tree", NULL);
+    return value;
+}
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "hostpaths")) {
         REQUIRE(argv[2][0] == '/');
@@ -61,7 +66,7 @@ int main(int argc, char **argv) {
         REQUIRE(open(path, O_RDONLY) == -1 && errno == ENOENT);
         snprintf(path, sizeof(path), "/proc/1/root%s", argv[2]);
         errno = 0;
-        REQUIRE(open(path, O_RDONLY) == -1 && errno == ENOENT);
+        REQUIRE(open(path, O_RDONLY) == -1 && (errno == ENOENT || errno == EACCES));
         snprintf(path, sizeof(path), "/proc/%s/environ", argv[3]);
         errno = 0;
         REQUIRE(open(path, O_RDONLY) == -1 && errno == ENOENT);
@@ -69,6 +74,36 @@ int main(int argc, char **argv) {
     }
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "state")) return state();
+    if (!strcmp(argv[1], "pid1")) {
+        // PID 1 is a fork of the host supervisor: none of its inherited state
+        // (environment, argv, stdio, executable) may be reachable.
+        char buf[4096];
+        errno = 0;
+        REQUIRE(open("/proc/1/environ", O_RDONLY) == -1 && errno == EACCES);
+        errno = 0;
+        REQUIRE(open("/proc/1/fd/1", O_WRONLY) == -1 && errno == EACCES);
+        errno = 0;
+        REQUIRE(open("/proc/1/fd/0", O_RDONLY) == -1 && errno == EACCES);
+        errno = 0;
+        REQUIRE(readlink("/proc/1/exe", buf, sizeof(buf)) == -1 && errno == EACCES);
+        errno = 0;
+        REQUIRE(chmod("/proc/1/exe", 0700) == -1 && errno == EACCES);
+        int fd = open("/proc/1/cmdline", O_RDONLY);
+        REQUIRE(fd >= 0);
+        ssize_t n = read(fd, buf, sizeof(buf));
+        REQUIRE(n >= 0);
+        for (ssize_t i = 0; i < n; i++) REQUIRE(buf[i] == 0);
+        close(fd);
+        return 0;
+    }
+    if (!strcmp(argv[1], "threadexec")) {
+        // Exec from a non-leader thread drops this task's parent-death signal;
+        // containment must not depend on it.
+        pthread_t thread;
+        REQUIRE(pthread_create(&thread, NULL, thread_exec, NULL) == 0);
+        pthread_join(thread, NULL);
+        return 2;
+    }
     if (!strcmp(argv[1], "setuid-exec")) {
         execl("/bin/setuid-probe", "setuid-probe", "state", NULL);
         return 2;

@@ -68,14 +68,15 @@ def run_checks(binary, base, parent):
         baseline = snapshot(rootfs)
         with Suite(parent) as suite:
 
-            def invoke(command=(), *, flags=(), expected=0, stdin=None, pass_fds=(), timeout_ms=2000):
+            def invoke(command=(), *, flags=(), expected=0, stdin=None, pass_fds=(), timeout_ms=2000, **popen):
                 args = [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
                         '--state-dir', str(state_dir),
                         '--memory', '32MiB', '--pids', '16', '--cpu-percent', '25',
                         '--timeout-ms', str(timeout_ms), '--stats', *flags]
                 if command:
                     args += ['--', *command]
-                p = suite.execute(args, input=stdin, text=True, capture_output=True, timeout=8, pass_fds=pass_fds)
+                p = suite.execute(args, input=stdin, text=True, capture_output=True, timeout=8, pass_fds=pass_fds,
+                                  **popen)
                 assert p.returncode == expected, (args, p.returncode, p.stdout, p.stderr)
                 assert not suite.groups(), 'cgroup leaked'
                 assert not suite.storage(), 'overlay storage leaked'
@@ -250,7 +251,7 @@ def run_checks(binary, base, parent):
             invoke(['/bin/security-probe', 'hostpaths', str(host_marker), str(os.getpid())])
             assert host_marker.read_text() == 'host sentinel: must not be visible in the sandbox'
             passed('host files and host proc are hidden through absolute paths, symlinks, traversal and proc root links')
-            for mode in ['state', 'inherit', 'setuid-exec', 'syscalls', 'files']:
+            for mode in ['state', 'inherit', 'setuid-exec', 'syscalls', 'files', 'pid1']:
                 invoke(['/bin/security-probe', mode])
             with tempfile.TemporaryFile() as inherited:
                 os.environ['SANDBOX_HOST_SECRET_TEST'] = 'must not leak'
@@ -258,7 +259,8 @@ def run_checks(binary, base, parent):
                 del os.environ['SANDBOX_HOST_SECRET_TEST']
             invoke(['/bin/sh', '-c', 'echo custom > /etc/allowed'], flags=['--writable', '/etc'])
             passed('capability/privilege locks, seccomp, Landlock, fork/exec/thread inheritance, and FD/environment cleanup')
-            p = invoke(['/bin/sh', '-c', 'test "$$" -eq 1; test "$(id -u)" -eq 0; test "$(cat /proc/1/comm)" = sh'])
+            # Wisp's own init is PID 1; the command is its child.
+            p = invoke(['/bin/sh', '-ec', 'test "$$" -ne 1; test "$PPID" -eq 1; test "$(id -u)" -eq 0'])
             assert p.stdout == ''
             p = invoke(['/bin/busybox', 'printf', '<%s>', 'hello world', '', '$(id); *', '--help'])
             assert p.stdout == '<hello world><><$(id); *><--help>'
@@ -266,6 +268,16 @@ def run_checks(binary, base, parent):
             invoke(['/bin/sh', '-c', 'exit 42'], expected=42)
             invoke(['/missing-command'], expected=127)
             passed('namespaces, arguments, stdin, and exit statuses')
+            # The sandbox has its own session and process group: kill(0, ...) from
+            # the workload must reach neither the supervisor nor its caller, so the
+            # timeout still fires and the supervisor survives. A new session keeps
+            # this runner safe if that regresses.
+            started = time.monotonic()
+            invoke(['/bin/sh', '-c', 'kill -STOP 0; sleep 30'], timeout_ms=1000, expected=124,
+                   start_new_session=True)
+            assert time.monotonic() - started < 4, 'timeout delayed by kill(0, SIGSTOP)'
+            invoke(['/bin/sh', '-c', 'kill -KILL 0; sleep 30'], expected=137, start_new_session=True)
+            passed('workload process-group signals cannot stop or kill the supervisor')
 
             # --workdir, --env, --stats-json, and --report structured JSON output.
             os.environ['SANDBOX_HOST_SECRET_TEST'] = 'must not leak'
@@ -593,6 +605,23 @@ def run_checks(binary, base, parent):
             assert not list(state_dir.glob('*.state'))
             passed('SIGKILL stops descendants; wisp --recover reclaims orphans while leaving live runs intact')
 
+            # A workload that execs from a non-leader thread loses its own
+            # parent-death signal; containment must still hold through PID 1.
+            process = suite.start([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                                   '--state-dir', str(state_dir),
+                                   '--memory', '32MiB', '--pids', '16', '--timeout-ms', '10000',
+                                   '--', '/bin/security-probe', 'threadexec'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ready(process)
+            process.kill()
+            process.communicate(timeout=5)
+            suite.wait_empty(suite.groups())
+            rec = subprocess.run([str(binary), '--recover', '--state-dir', str(state_dir)],
+                                 capture_output=True, text=True, timeout=8)
+            assert rec.returncode == 0 and rec.stdout.strip() == 'recovered=1 active=0 failed=0', (rec.stdout, rec.stderr)
+            assert not suite.groups() and not suite.storage()
+            passed('SIGKILL containment holds after the workload execs from a thread')
+
             # --readonly mounts inside writable /workspace and --allow-cmd Landlock EXECUTE.
             ro_dir = Path(temporary) / 'readonly-test'
             (ro_dir / 'tests').mkdir(parents=True)
@@ -688,6 +717,65 @@ def run_checks(binary, base, parent):
             assert not suite.groups() and not suite.storage()
             assert not list(state_dir.glob('*.state'))
             passed('interactive wisp session with state persistence, per-command timeout, stray reaping, --allow-cmd, and --eval-mode each (fresh)')
+
+            # Session PID 1 is a fork of the supervisor. Commands must not read its
+            # environment or argv, write its stdout, or chmod its executable.
+            bin_copy = Path(temporary) / 'wisp-copy'
+            shutil.copyfile(binary, bin_copy)
+            bin_copy.chmod(0o755)
+            sentinel = 'wisp-session-host-sentinel'
+            sess_input = '\n'.join([
+                json.dumps({'cmd': ['/bin/security-probe', 'pid1']}),
+                json.dumps({'cmd': ['/bin/sh', '-c',
+                                    'echo INJECTED-LINE >> /proc/1/fd/1; echo INJECTED-LINE >> /proc/1/fd/2; '
+                                    'chmod 700 /proc/1/exe; cat /proc/1/environ /proc/1/cmdline; true']}),
+                json.dumps({'op': 'close'}),
+            ]) + '\n'
+            p = suite.execute(
+                [str(bin_copy), 'session', '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--env', f'MARK={sentinel}-argv'],
+                input=sess_input, capture_output=True, text=True, timeout=15,
+                env={**os.environ, 'WISP_SESSION_SENTINEL': sentinel},
+            )
+            assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+            out_lines = p.stdout.strip().splitlines()
+            assert len(out_lines) == 3, out_lines
+            lines = [json.loads(line) for line in out_lines]
+            assert lines[0]['exit_code'] == 0, lines[0]
+            # An injected line would arrive as its own stdout/stderr line; the summary
+            # line legitimately echoes the command text.
+            assert 'INJECTED-LINE' not in out_lines and 'INJECTED-LINE' not in p.stderr, (p.stdout, p.stderr)
+            assert sentinel not in lines[1]['stdout'], lines[1]
+            assert bin_copy.stat().st_mode & 0o7777 == 0o755, oct(bin_copy.stat().st_mode)
+            bin_copy.unlink()
+            assert not suite.groups() and not suite.storage()
+            passed('session PID 1 environment, argv, stdio and executable are unreachable from commands')
+
+            # Fresh-eval staging merges the caller's inputs with candidate files. A
+            # directory symlink in the inputs must not redirect a candidate write
+            # out of the staging tree onto the host.
+            merge_in = Path(temporary) / 'merge-input'
+            (merge_in / 'a').mkdir(parents=True)
+            (merge_in / 'a' / 'up').symlink_to('..')
+            canary = Path(temporary) / 'merge-canary'
+            canary.mkdir()
+            # From staging cand-N, a/up/a/up/../.. climbs to /tmp when a/up is the input link.
+            escape = os.path.relpath(canary, '/tmp')
+            merge_report = Path(temporary) / 'merge-report.json'
+            invoke(['/bin/sh', '-ec', f'''
+                    cd /workspace
+                    rm a/up
+                    mkdir -p a/up/evil
+                    printf MERGE-ESCAPE > a/up/evil/FILE
+                    ln -s a/up/a/up/../../{escape} evil
+                '''],
+                flags=['--input', f'{merge_in}:/workspace', '--eval-cmd', '/bin/true',
+                       '--report', str(merge_report)],
+                timeout_ms=4000)
+            assert list(canary.iterdir()) == [], list(canary.iterdir())
+            assert json.loads(merge_report.read_text())['eval'] is not None
+            passed('fresh-eval staging never follows input symlinks onto the host')
 
             # Detached `wisp start` / `wisp exec` / `wisp stop` with --eval-mode end (fresh + export)
             # and --eval-mode each (--eval-sandbox same).
