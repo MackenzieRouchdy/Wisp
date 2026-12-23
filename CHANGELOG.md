@@ -9,7 +9,7 @@ All notable changes to Wisp are recorded here. The format follows
 The release workflow publishes the section whose heading matches the tag, so
 each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-23
 
 First tagged release. Wisp is experimental: required isolation controls fail
 closed, but passing its test suite does not establish production security, and
