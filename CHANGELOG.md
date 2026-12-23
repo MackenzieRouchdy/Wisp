@@ -9,6 +9,19 @@ All notable changes to Wisp are recorded here. The format follows
 The release workflow publishes the section whose heading matches the tag, so
 each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
+## [Unreleased]
+
+### Added
+
+- `python/`: `wisp-sandbox`, a Python SDK (Python 3.11+, no dependencies) that
+  drives the `wisp` binary through the interface in PROTOCOL.md: one-shot
+  runs, sessions, detached sessions, image import, recovery, and a verified
+  release download. It requires Wisp 0.2.0 or newer. See
+  [python/README.md](python/README.md).
+- CI runs the SDK's unit tests on Python 3.11 and 3.14, and its integration
+  tests against the real binary in the kernel security job on x86-64 and
+  ARM64, with both the runner's Python and Python 3.11.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

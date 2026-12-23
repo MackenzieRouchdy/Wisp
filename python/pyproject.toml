@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wisp-sandbox"
+version = "0.1.0"
+description = "Python SDK for Wisp, a rootless Linux sandbox for disposable command execution"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+dependencies = []
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/MackenzieRouchdy/Wisp"
+Protocol = "https://github.com/MackenzieRouchdy/Wisp/blob/main/PROTOCOL.md"
+
+[tool.setuptools]
+packages = ["wisp_sandbox"]
+
+[tool.setuptools.package-data]
+wisp_sandbox = ["py.typed"]
