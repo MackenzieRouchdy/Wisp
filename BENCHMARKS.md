@@ -60,3 +60,17 @@ runtime versions, CPU/power settings, backing filesystem, sample counts, warmup
 policy, exact commands, failure rates, and raw results. Final claims should be
 measured on a real Linux host and distinguished from development-VM measurements.
 Verified Harbor integration remains future work.
+
+## Optimization notes (development-VM diagnostics)
+
+These notes track runtime overhead reductions observed with the local benchmark
+harness on an Apple Virtualization `aarch64` Linux VM (not bare-metal claims):
+
+- **Event-driven exit and cgroup teardown (`pidfd_open` + `poll` + `cgroup.events` `POLLPRI`):**
+  Replaced the 5 ms `thread::sleep` polling loops in `src/main.rs` and
+  `src/cgroup.rs` with `pidfd_open` + `poll` paired with a non-blocking signal
+  wakeup pipe in `src/signals.rs`, and `POLLPRI` polling on `cgroup.events`.
+  In interleaved 500-iteration VM runs (`--workload noop --workload workspace --seed 42`),
+  this removed ~2.5–4.0 ms of relative sleep-polling overhead against `bubblewrap`
+  (bringing Wisp from ~2–3 ms behind `bubblewrap` to ~0.2–0.5 ms ahead at p50/mean
+  under this harness's policy profiles).

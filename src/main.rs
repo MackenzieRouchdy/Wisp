@@ -10,12 +10,14 @@ mod state;
 
 use cli::{Action, Config, USAGE, parse_args};
 use std::{
-    env, fs,
-    os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
+    env, fs, io,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::DirBuilderExt, process::ExitStatusExt},
+    },
     path::PathBuf,
     process::{Command, ExitCode, ExitStatus},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 // Mounts exist only in the child's mount namespace. The parent waits for that
@@ -148,8 +150,22 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             .spawn()
             .map_err(|err| format!("cannot assign child to cgroup or start unshare: {err}"))?;
         directory.1 = false;
+        let pidfd = linux::pidfd_open(child.id())
+            .map_err(|err| format!("cannot open pidfd for sandbox child: {err}"))?;
         let mut interrupted = false;
         let result = (|| -> Result<ExitStatus, String> {
+            let mut fds = [
+                linux::PollFd {
+                    fd: pidfd.as_raw_fd(),
+                    events: linux::POLLIN,
+                    revents: 0,
+                },
+                linux::PollFd {
+                    fd: signals.wake_fd().as_raw_fd(),
+                    events: linux::POLLIN,
+                    revents: 0,
+                },
+            ];
             loop {
                 if let Some(signal) = signals.pending() {
                     interrupted = true;
@@ -161,13 +177,19 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 if let Some(status) = child.try_wait().map_err(|e| format!("cannot wait for child: {e}"))? {
                     return Ok(status);
                 }
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     group.kill()?;
                     child.wait().map_err(|e| format!("cannot reap timed-out child: {e}"))?;
                     eprintln!("wisp: wall-clock timeout exceeded");
                     return Ok(ExitStatus::from_raw(124 << 8));
                 }
-                thread::sleep(Duration::from_millis(5));
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                match linux::poll_fds(&mut fds, timeout_ms) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(format!("cannot poll sandbox child: {err}")),
+                }
             }
         })();
         // Kill remaining descendants and verify the cgroup is empty before reading

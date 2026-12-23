@@ -1,6 +1,7 @@
-use crate::cli::Limits;
-use std::{fs::{self, File, OpenOptions}, io, os::{fd::AsRawFd, unix::process::CommandExt},
-    path::{Path, PathBuf}, process::Command, thread, time::{Duration, Instant}};
+use crate::{cli::Limits, linux as sys};
+use std::{fs::{self, File, OpenOptions}, io::{self, Read, Seek, SeekFrom},
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 
 unsafe extern "C" {
     fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
@@ -35,18 +36,36 @@ pub fn resolve_parent(parent: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 pub fn stop_path(path: &Path) -> Result<(), String> {
-    let events = fs::read_to_string(path.join("cgroup.events"))
+    let mut events_file = File::open(path.join("cgroup.events"))
+        .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
+    let mut events = String::new();
+    events_file.read_to_string(&mut events)
         .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
     if events.lines().any(|line| line == "populated 0") { return Ok(()); }
     fs::write(path.join("cgroup.kill"), "1")
         .map_err(|e| format!("cannot kill sandbox cgroup: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut fds = [sys::PollFd {
+        fd: events_file.as_raw_fd(),
+        events: sys::POLLPRI | sys::POLLERR,
+        revents: 0,
+    }];
     loop {
-        let events = fs::read_to_string(path.join("cgroup.events"))
+        events.clear();
+        events_file.seek(SeekFrom::Start(0))
+            .and_then(|_| events_file.read_to_string(&mut events))
             .map_err(|e| format!("cannot check cgroup cleanup: {e}"))?;
         if events.lines().any(|line| line == "populated 0") { break; }
-        if Instant::now() >= deadline { return Err("sandbox cgroup did not become empty after kill".into()); }
-        thread::sleep(Duration::from_millis(5));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("sandbox cgroup did not become empty after kill".into());
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        match sys::poll_fds(&mut fds, timeout_ms) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(format!("cannot poll cgroup.events: {err}")),
+        }
     }
     Ok(())
 }

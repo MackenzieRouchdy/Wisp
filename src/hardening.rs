@@ -222,6 +222,7 @@ mod tests {
         assert_eq!(size_of::<Program>(), 16);
         assert_eq!(size_of::<sys::CapHeader>(), 8);
         assert_eq!(size_of::<sys::CapData>(), 12);
+        assert_eq!(size_of::<sys::PollFd>(), 8);
     }
     #[test]
     fn filter_restricts_socket_families() {
