@@ -12,7 +12,7 @@ pub fn namespace_id() -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot inspect network namespace: {e}"))
 }
 
-pub fn verify(parent_namespace: &PathBuf) -> Result<(), String> {
+pub fn verify(parent_namespace: &std::path::Path) -> Result<(), String> {
     if namespace_id()? == *parent_namespace {
         return Err("network isolation unavailable: child still shares the parent's network namespace".into());
     }
@@ -24,7 +24,7 @@ pub fn verify(parent_namespace: &PathBuf) -> Result<(), String> {
         return Err(format!("deny networking requires only loopback; found {names:?}"));
     }
     // Loopback deliberately stays down. Verify the kernel state, not an
-    // assumption about unshare's defaults. The socket is dropped on return.
+    // assumption about kernel netns defaults. The socket is dropped on return.
     let socket = UdpSocket::bind("0.0.0.0:0")
         .map_err(|e| format!("cannot inspect loopback state: {e}"))?;
     let mut request = InterfaceRequest { name: [0; 16], data: [0; 24] };

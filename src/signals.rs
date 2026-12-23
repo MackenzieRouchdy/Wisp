@@ -57,6 +57,16 @@ impl Guard {
         self.wake_read.as_fd()
     }
 }
+
+/// Reset catchable signal handlers to `SIG_DFL` in forked children so the
+/// sandbox helper and workload do not inherit the parent's wakeup handler.
+pub fn reset_defaults() {
+    WAKE_WRITE_FD.store(-1, Ordering::SeqCst);
+    PENDING.store(0, Ordering::SeqCst);
+    for number in [1, 2, 15] {
+        unsafe { signal(number, 0); } // SIG_DFL
+    }
+}
 impl Drop for Guard {
     fn drop(&mut self) {
         for &(number, previous) in &self.previous {

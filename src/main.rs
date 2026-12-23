@@ -16,7 +16,7 @@ use std::{
         unix::{fs::DirBuilderExt, process::ExitStatusExt},
     },
     path::PathBuf,
-    process::{Command, ExitCode, ExitStatus},
+    process::{ExitCode, ExitStatus},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -108,51 +108,28 @@ fn run(config: Config) -> Result<ExitStatus, String> {
             &config.writable,
         )?;
         let group = cgroup::Cgroup::create_in(&cgroup_parent, &run_id, &config.limits)?;
-        let mut command = Command::new("unshare");
-        command
-            .args([
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--propagation",
-                "private",
-                "--pid",
-                "--fork",
-                "--kill-child=KILL",
-                "--ipc",
-                "--uts",
-                "--net",
-                "--",
-            ])
-            .arg(env::current_exe().map_err(|e| format!("resolve wisp executable: {e}"))?)
-            .arg("--sandbox-child")
-            .arg(&rootfs)
-            .arg(&directory.0)
-            .arg(network::namespace_id()?)
-            .arg(config.writable.len().to_string())
-            .args(&config.writable)
-            .arg(if config.check { "check" } else { "run" })
-            .arg("--")
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .env("LANG", "C")
-            .args(config.command);
-        group.attach_before_exec(&mut command)?;
+        let parent_network = network::namespace_id()?;
+        let membership = group.membership_file()?;
         let deadline = Instant::now() + config.limits.timeout;
-        // Stdio remains inherited. The child joins the configured cgroup in
-        // pre_exec; spawn cannot return success before that assignment succeeds.
         if let Some(signal) = signals.pending() {
             group.cleanup()?;
             directory.cleanup()?;
             return Ok(ExitStatus::from_raw((128 + signal) << 8));
         }
-        let mut child = command
-            .spawn()
-            .map_err(|err| format!("cannot assign child to cgroup or start unshare: {err}"))?;
+        let spec = child::Spec {
+            rootfs: &rootfs,
+            run_dir: &directory.0,
+            parent_network: &parent_network,
+            writable: &config.writable,
+            check: config.check,
+            command: &config.command,
+        };
+        let helper_pid = child::spawn_native(&spec, membership)?;
         directory.1 = false;
-        let pidfd = linux::pidfd_open(child.id())
+        let pidfd = linux::pidfd_open(helper_pid as u32)
             .map_err(|err| format!("cannot open pidfd for sandbox child: {err}"))?;
         let mut interrupted = false;
+        let mut reaped = false;
         let result = (|| -> Result<ExitStatus, String> {
             let mut fds = [
                 linux::PollFd {
@@ -170,17 +147,24 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 if let Some(signal) = signals.pending() {
                     interrupted = true;
                     group.kill()?;
-                    child.wait().map_err(|e| format!("cannot reap interrupted child: {e}"))?;
+                    linux::waitpid_checked(helper_pid, 0)
+                        .map_err(|e| format!("cannot reap interrupted child: {e}"))?;
+                    reaped = true;
                     eprintln!("wisp: interrupted by signal {signal}");
                     return Ok(ExitStatus::from_raw((128 + signal) << 8));
                 }
-                if let Some(status) = child.try_wait().map_err(|e| format!("cannot wait for child: {e}"))? {
-                    return Ok(status);
+                if let Some(raw_status) = linux::waitpid_checked(helper_pid, linux::WNOHANG)
+                    .map_err(|e| format!("cannot wait for child: {e}"))?
+                {
+                    reaped = true;
+                    return Ok(ExitStatus::from_raw(raw_status));
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     group.kill()?;
-                    child.wait().map_err(|e| format!("cannot reap timed-out child: {e}"))?;
+                    linux::waitpid_checked(helper_pid, 0)
+                        .map_err(|e| format!("cannot reap timed-out child: {e}"))?;
+                    reaped = true;
                     eprintln!("wisp: wall-clock timeout exceeded");
                     return Ok(ExitStatus::from_raw(124 << 8));
                 }
@@ -198,7 +182,9 @@ fn run(config: Config) -> Result<ExitStatus, String> {
         directory.1 = true;
         let stats = if config.stats { Some(group.stats()) } else { None };
         group.cleanup()?;
-        let _ = child.wait();
+        if !reaped {
+            let _ = linux::waitpid_checked(helper_pid, 0);
+        }
         let export_result = if !config.check && !interrupted && !prepared_exports.is_empty() {
             match &result {
                 Ok(status) => artifacts::export_all(
@@ -237,15 +223,6 @@ fn run(config: Config) -> Result<ExitStatus, String> {
 }
 
 fn main() -> ExitCode {
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--sandbox-child")) {
-        return match child::entry(env::args_os().skip(2)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("wisp: child setup: {error}");
-                ExitCode::from(125)
-            }
-        };
-    }
     let config = match parse_args(env::args_os().skip(1)) {
         Ok(Action::Run(config)) => *config,
         Ok(Action::Help) => {

@@ -77,6 +77,13 @@ pub const POLLPRI: i16 = 0x2;
 pub const POLLERR: i16 = 0x8;
 pub const LOCK_EX: c_int = 2;
 pub const LOCK_NB: c_int = 4;
+pub const WNOHANG: c_int = 1;
+pub const CLONE_NEWNS: c_int = 0x0002_0000;
+pub const CLONE_NEWUTS: c_int = 0x0400_0000;
+pub const CLONE_NEWIPC: c_int = 0x0800_0000;
+pub const CLONE_NEWUSER: c_int = 0x1000_0000;
+pub const CLONE_NEWPID: c_int = 0x2000_0000;
+pub const CLONE_NEWNET: c_int = 0x4000_0000;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: c_int = 0o40000;
 #[cfg(target_arch = "x86_64")]
@@ -90,7 +97,12 @@ unsafe extern "C" {
     pub fn syscall(number: c_long, ...) -> c_long;
     pub fn prctl(option: c_int, ...) -> c_int;
     pub fn getpid() -> c_int;
+    pub fn getppid() -> c_int;
     pub fn geteuid() -> u32;
+    pub fn getegid() -> u32;
+    pub fn fork() -> c_int;
+    pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    pub fn _exit(status: c_int) -> !;
     fn mount(source: *const c_char, target: *const c_char, kind: *const c_char,
         flags: c_ulong, data: *const c_void) -> c_int;
     fn umount2(target: *const c_char, flags: c_int) -> c_int;
@@ -107,6 +119,7 @@ unsafe extern "C" {
     fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
     fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
 }
 
@@ -303,6 +316,38 @@ pub fn pipe_nonblock() -> io::Result<(OwnedFd, OwnedFd)> {
         Err(io::Error::last_os_error())
     } else {
         Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+}
+
+pub fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as c_int; 2];
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+}
+
+pub fn unshare_namespaces(flags: c_int) -> Result<(), String> {
+    checked(unsafe { syscall(SYS_UNSHARE, flags as c_long) }, "unshare namespaces")?;
+    Ok(())
+}
+
+pub fn waitpid_checked(pid: c_int, options: c_int) -> io::Result<Option<c_int>> {
+    loop {
+        let mut status: c_int = 0;
+        let res = unsafe { waitpid(pid, &mut status, options) };
+        if res < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if res == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(status));
     }
 }
 

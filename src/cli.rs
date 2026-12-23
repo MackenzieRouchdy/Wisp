@@ -28,7 +28,7 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --recover                Clean up orphaned cgroups and backing storage from crashed/SIGKILLed runs\n\
   -h, --help               Show this help\n\
 Each run uses a disposable overlay over a trusted base rootfs.\n\
-Requires Linux, rootless overlayfs, util-linux, and delegated cpu/memory/pids\n\
+Requires Linux, rootless overlayfs, and delegated cpu/memory/pids\n\
 controllers. No limits are silently disabled. External networking is denied;\n\
 capabilities are dropped and no_new_privs, seccomp, Landlock ABI >= 5 are required.\n\
 This runtime is experimental; network allowlists and a complete security review are pending.\n\

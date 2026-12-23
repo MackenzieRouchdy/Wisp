@@ -74,3 +74,12 @@ harness on an Apple Virtualization `aarch64` Linux VM (not bare-metal claims):
   this removed ~2.5–4.0 ms of relative sleep-polling overhead against `bubblewrap`
   (bringing Wisp from ~2–3 ms behind `bubblewrap` to ~0.2–0.5 ms ahead at p50/mean
   under this harness's policy profiles).
+- **Native Rust namespace creation (`unshare(2)` + direct PID 1 `fork`, zero re-exec):**
+  Replaced spawning external `util-linux` `unshare` and re-execing `wisp --sandbox-child`
+  with direct `fork()` + `unshare(2)` + `/proc/self/{setgroups,uid_map,gid_map}` +
+  PID 1 `fork()` in `src/child.rs` (keeping cgroup join before `unshare(2)` and
+  handshake-verified `PR_SET_PDEATHSIG(SIGKILL)` across PID 1). In interleaved
+  500-iteration VM runs (`--workload noop --workload workspace --seed 42`), Wisp
+  dropped to **1.874 ms p50** (`noop`, vs `bubblewrap` 2.267 ms) and
+  **2.144 ms p50** (`workspace`, vs `bubblewrap` 2.808 ms), eliminating two
+  `execve` hops and the `util-linux` runtime dependency.

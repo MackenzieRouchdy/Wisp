@@ -15,7 +15,7 @@ cargo run -- --rootfs /path/to/alpine \
 | --- | --- | --- |
 | `--memory` | `512MiB` | `memory.max`, including sandbox setup and descendants |
 | `--swap` | `0` | Additional swap allowance via `memory.swap.max` |
-| `--pids` | `128` | Processes and threads, including `unshare` and setup helpers |
+| `--pids` | `128` | Processes and threads, including setup helpers |
 | `--cpu-percent` | `100` | CPU quota: 100 is one CPU; 50 is half a CPU |
 | `--timeout-ms` | `30000` | Elapsed time, including setup; expiry kills the whole cgroup |
 | `--cgroup-parent` | Current cgroup | Delegated directory where a per-run child cgroup is created |
@@ -59,13 +59,14 @@ requires `no_new_privs`, empty capability sets, seccomp, Landlock ABI >= 5, and
 an isolated network namespace with only a down loopback interface.
 Every normal run performs these checks before executing the requested command.
 `--check` performs the same setup and exits without executing a rootfs program.
-Only `unshare` is required as an external host setup utility. See `HARDENING.md`
+No external host setup utilities are required. See `HARDENING.md`
 for the filesystem policy and protection details.
 
-The synchronization uses Rust's `Command::spawn` error pipe: the forked child
-writes `0` to a pre-opened `cgroup.procs` descriptor in a `pre_exec` callback.
-This joins the configured cgroup before `unshare` is executed, so its descendants
-inherit the limits. The Rust parent remains outside the sandbox cgroup.
+The synchronization uses a pipe between the supervisor and its forked namespace
+helper: the helper writes `0` to a pre-opened `cgroup.procs` descriptor and
+signals readiness before calling `unshare(2)`, so namespace creation and all
+descendants inherit the limits. The Rust parent remains outside the sandbox
+cgroup.
 
 No preflight can guarantee that the host remains unchanged afterward. Kernel
 failures during actual setup still abort execution. This is not a complete

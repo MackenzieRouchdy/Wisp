@@ -1,48 +1,247 @@
-use crate::{hardening, linux as sys, network};
-use std::{env, ffi::OsString, fs::{self, File, OpenOptions}, io::{Read, Write},
-    os::unix::{fs::FileTypeExt, process::CommandExt}, path::{Path, PathBuf}, process::Command};
+use crate::{hardening, linux as sys, network, signals};
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::FileTypeExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+};
 
-fn contextual<T>(result: std::io::Result<T>, what: &str) -> Result<T, String> {
+pub struct Spec<'a> {
+    pub rootfs: &'a Path,
+    pub run_dir: &'a Path,
+    pub parent_network: &'a Path,
+    pub writable: &'a [PathBuf],
+    pub check: bool,
+    pub command: &'a [OsString],
+}
+
+fn contextual<T>(result: io::Result<T>, what: &str) -> Result<T, String> {
     result.map_err(|e| format!("{what}: {e}"))
 }
 
-pub fn entry(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+fn read_byte(fd: i32) -> io::Result<Option<u8>> {
+    let mut byte = [0_u8; 1];
+    loop {
+        let n = unsafe { sys::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n == 1 {
+            return Ok(Some(byte[0]));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn write_byte(fd: i32, byte: u8) -> io::Result<()> {
+    let buf = [byte];
+    loop {
+        let n = unsafe { sys::write(fd, buf.as_ptr().cast(), 1) };
+        if n == 1 {
+            return Ok(());
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        } else {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+    }
+}
+
+/// Fork the namespace helper from the single-threaded supervisor, join the
+/// sandbox cgroup before unsharing namespaces and writing UID/GID maps, then
+/// fork PID 1 to mount the overlay, apply hardening, and exec the workload.
+/// Eliminates both the external `unshare` binary and re-execing `wisp`.
+pub fn spawn_native(spec: &Spec<'_>, cgroup_procs: File) -> Result<i32, String> {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    let (cg_ready_r, cg_ready_w) =
+        sys::pipe_cloexec().map_err(|e| format!("create cgroup sync pipe: {e}"))?;
+    let parent_pid = unsafe { sys::getpid() };
+    let helper_pid = unsafe { sys::fork() };
+    if helper_pid < 0 {
+        return Err(format!("fork namespace helper: {}", io::Error::last_os_error()));
+    }
+    if helper_pid == 0 {
+        drop(cg_ready_r);
+        run_helper(spec, parent_pid, cgroup_procs, cg_ready_w);
+    }
+    drop(cgroup_procs);
+    drop(cg_ready_w);
+    let synced = read_byte(cg_ready_r.as_raw_fd());
+    drop(cg_ready_r);
+    match synced {
+        Ok(Some(b'O')) => Ok(helper_pid),
+        _ => {
+            let _ = sys::waitpid_checked(helper_pid, 0);
+            Err("cannot assign child to cgroup before namespace setup".into())
+        }
+    }
+}
+
+fn run_helper(
+    spec: &Spec<'_>,
+    parent_pid: i32,
+    cgroup_procs: File,
+    cg_ready_w: std::os::fd::OwnedFd,
+) -> ! {
+    // Arm SIGKILL on supervisor death and confirm parent did not die before prctl.
+    if unsafe { sys::prctl(1, 9_u64, 0_u64, 0_u64, 0_u64) } < 0
+        || unsafe { sys::getppid() } != parent_pid
+    {
+        unsafe { sys::_exit(125) };
+    }
+    signals::reset_defaults();
+    // Join the configured cgroup BEFORE unsharing namespaces or allocating mounts.
+    if write_byte(cgroup_procs.as_raw_fd(), b'0').is_err() {
+        eprintln!("wisp: cannot assign helper to cgroup: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    }
+    drop(cgroup_procs);
+    if write_byte(cg_ready_w.as_raw_fd(), b'O').is_err() {
+        unsafe { sys::_exit(125) };
+    }
+    drop(cg_ready_w);
+    // Close all parent-only descriptors (including RunRecord flock and signal
+    // pipes) and any extra inherited FDs before unsharing namespaces.
+    if unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, 3_u32, u32::MAX, 0_u32) } < 0 {
+        eprintln!("wisp: close inherited descriptors: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    }
+
+    let uid = unsafe { sys::geteuid() };
+    let gid = unsafe { sys::getegid() };
+    let flags = sys::CLONE_NEWUSER
+        | sys::CLONE_NEWNS
+        | sys::CLONE_NEWPID
+        | sys::CLONE_NEWIPC
+        | sys::CLONE_NEWUTS
+        | sys::CLONE_NEWNET;
+    if let Err(err) = sys::unshare_namespaces(flags) {
+        eprintln!("wisp: {err}");
+        unsafe { sys::_exit(125) };
+    }
+    if let Err(err) = write_id_maps(uid, gid) {
+        eprintln!("wisp: {err}");
+        unsafe { sys::_exit(125) };
+    }
+
+    let Ok((ready_r, ready_w)) = sys::pipe_cloexec() else {
+        eprintln!("wisp: create pid1 ready pipe: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    };
+    let Ok((go_r, go_w)) = sys::pipe_cloexec() else {
+        eprintln!("wisp: create pid1 go pipe: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    };
+    let pid1 = unsafe { sys::fork() };
+    if pid1 < 0 {
+        eprintln!("wisp: fork sandbox PID 1: {}", io::Error::last_os_error());
+        unsafe { sys::_exit(125) };
+    }
+    if pid1 == 0 {
+        drop(ready_r);
+        drop(go_w);
+        if unsafe { sys::prctl(1, 9_u64, 0_u64, 0_u64, 0_u64) } < 0 {
+            eprintln!("wisp: set PID 1 parent-death signal: {}", io::Error::last_os_error());
+            unsafe { sys::_exit(125) };
+        }
+        // Confirm helper is still alive AFTER arming PR_SET_PDEATHSIG (in a new
+        // PID namespace getppid() is 0, so use a 1-byte handshake instead).
+        if write_byte(ready_w.as_raw_fd(), b'R').is_err() {
+            unsafe { sys::_exit(125) };
+        }
+        drop(ready_w);
+        if !matches!(read_byte(go_r.as_raw_fd()), Ok(Some(b'G'))) {
+            unsafe { sys::_exit(125) };
+        }
+        drop(go_r);
+        match setup_and_exec(spec) {
+            Ok(()) => unsafe { sys::_exit(0) },
+            Err(error) => {
+                eprintln!("wisp: child setup: {error}");
+                unsafe { sys::_exit(125) };
+            }
+        }
+    }
+
+    drop(ready_w);
+    drop(go_r);
+    if matches!(read_byte(ready_r.as_raw_fd()), Ok(Some(b'R'))) {
+        let _ = write_byte(go_w.as_raw_fd(), b'G');
+    }
+    drop(ready_r);
+    drop(go_w);
+
+    match sys::waitpid_checked(pid1, 0) {
+        Ok(Some(raw_status)) => {
+            let status = ExitStatus::from_raw(raw_status);
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+            unsafe { sys::_exit(code) };
+        }
+        _ => unsafe { sys::_exit(125) },
+    }
+}
+
+fn write_id_maps(uid: u32, gid: u32) -> Result<(), String> {
+    fs::write("/proc/self/setgroups", "deny")
+        .map_err(|e| format!("disable setgroups in user namespace: {e}"))?;
+    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"))
+        .map_err(|e| format!("write user namespace uid_map: {e}"))?;
+    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"))
+        .map_err(|e| format!("write user namespace gid_map: {e}"))?;
+    Ok(())
+}
+
+fn setup_and_exec(spec: &Spec<'_>) -> Result<(), String> {
     if unsafe { sys::getpid() } != 1 {
         return Err("internal setup must run as PID 1 in a fresh PID namespace".into());
     }
-    let mut args = args;
-    let rootfs = PathBuf::from(args.next().ok_or("internal setup missing rootfs")?);
-    let run = PathBuf::from(args.next().ok_or("internal setup missing run directory")?);
-    let parent_network = PathBuf::from(args.next().ok_or("internal setup missing parent network namespace")?);
-    network::verify(&parent_network)?;
-    let count: usize = args.next().and_then(|s| s.to_str().and_then(|s| s.parse().ok()))
-        .ok_or("internal setup missing writable-path count")?;
-    let writable: Vec<PathBuf> = args.by_ref().take(count).map(PathBuf::from).collect();
-    let check = match args.next().as_deref() {
-        Some(mode) if mode == "check" => true,
-        Some(mode) if mode == "run" => false,
-        _ => return Err("invalid internal setup mode".into()),
-    };
-    if writable.len() != count || args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
-        return Err("invalid internal setup arguments".into());
+    if spec.command.is_empty() != spec.check {
+        return Err("invalid internal workload arguments".into());
     }
-    let command: Vec<_> = args.collect();
-    if command.is_empty() != check { return Err("invalid internal workload arguments".into()); }
+    network::verify(spec.parent_network)?;
 
     // All mounts occur before any capability is dropped. The host-loaded Rust
     // process continues running across pivot_root without a libc in the rootfs.
     sys::mount_fs(None, Path::new("/"), None, (1 << 18) | 16384, None)?;
-    let lower = run.join("lower");
-    let merged = run.join("merged");
-    sys::mount_fs(Some(rootfs.as_os_str()), &lower, None, 4096, None)?;
+    let lower = spec.run_dir.join("lower");
+    let merged = spec.run_dir.join("merged");
+    sys::mount_fs(Some(spec.rootfs.as_os_str()), &lower, None, 4096, None)?;
     sys::make_bind_readonly(&lower)?;
-    let options = format!("userxattr,lowerdir={},upperdir={},workdir={}",
-        lower.display(), run.join("upper").display(), run.join("work").display());
+    let options = format!(
+        "userxattr,lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        spec.run_dir.join("upper").display(),
+        spec.run_dir.join("work").display()
+    );
     sys::mount_fs(Some("overlay".as_ref()), &merged, Some("overlay"), 0, Some(&options))?;
     // Procfs is mounted while the original procfs is still reachable.
     sys::mount_fs(Some("proc".as_ref()), &merged.join("proc"), Some("proc"), 2 | 4 | 8, None)?;
-    sys::mount_fs(Some("tmpfs".as_ref()), &merged.join("dev"), Some("tmpfs"), 2 | 8,
-        Some("size=1m,nr_inodes=64,mode=755"))?;
+    sys::mount_fs(
+        Some("tmpfs".as_ref()),
+        &merged.join("dev"),
+        Some("tmpfs"),
+        2 | 8,
+        Some("size=1m,nr_inodes=64,mode=755"),
+    )?;
     for name in ["null", "zero", "random", "urandom"] {
         let source = Path::new("/dev").join(name);
         let target = merged.join("dev").join(name);
@@ -52,11 +251,14 @@ pub fn entry(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         sys::mount_fs(None, &target, None, 4096 | 32 | 2 | 8, None)?;
     }
     contextual(env::set_current_dir(&merged), "enter merged filesystem")?;
-    let old = format!(".oldroot-{}", run.file_name().unwrap().to_string_lossy());
+    let old = format!(".oldroot-{}", spec.run_dir.file_name().unwrap().to_string_lossy());
     contextual(fs::create_dir(&old), "create old-root mountpoint")?;
     let dot = sys::string(".".as_ref())?;
     let old_c = sys::string(old.as_ref())?;
-    sys::checked(unsafe { sys::syscall(sys::SYS_PIVOT_ROOT, dot.as_ptr(), old_c.as_ptr()) }, "pivot_root")?;
+    sys::checked(
+        unsafe { sys::syscall(sys::SYS_PIVOT_ROOT, dot.as_ptr(), old_c.as_ptr()) },
+        "pivot_root",
+    )?;
     contextual(env::set_current_dir("/"), "enter new root")?;
     let old = Path::new("/").join(old);
     sys::detach(&old)?;
@@ -79,16 +281,28 @@ pub fn entry(args: impl Iterator<Item = OsString>) -> Result<(), String> {
             return Err(format!("{} failed device I/O probe", path.display()));
         }
     }
-    contextual(OpenOptions::new().write(true).open("/dev/null")
-        .and_then(|mut f| f.write_all(b"probe")), "write mounted /dev/null")?;
+    contextual(
+        OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .and_then(|mut f| f.write_all(b"probe")),
+        "write mounted /dev/null",
+    )?;
 
-    hardening::apply(&writable)?;
-    network::verify(&parent_network)?;
-    if check { return Ok(()); }
+    hardening::apply(spec.writable)?;
+    network::verify(spec.parent_network)?;
+    if spec.check {
+        return Ok(());
+    }
     // Never execute workload code before every required protection succeeds.
-    let error = Command::new(&command[0]).args(&command[1..]).exec();
+    let error = Command::new(&spec.command[0])
+        .args(&spec.command[1..])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LANG", "C")
+        .exec();
     // Match shell conventions without treating a missing workload as a setup
-    // failure. The Rust child exits directly so it does not run parent cleanup.
-    eprintln!("wisp: cannot execute {:?}: {error}", command[0]);
-    std::process::exit(if error.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });
+    // failure. Exit directly via _exit so parent cleanup never runs.
+    eprintln!("wisp: cannot execute {:?}: {error}", spec.command[0]);
+    unsafe { sys::_exit(if error.kind() == io::ErrorKind::NotFound { 127 } else { 126 }) };
 }

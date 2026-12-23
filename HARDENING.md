@@ -1,10 +1,9 @@
 # Child hardening
 
-Wisp uses a trusted Rust child for mount setup, `pivot_root`, hardening,
-and execution. It starts that executable while the host root is still visible,
-so a glibc-linked wisp can prepare an Alpine/musl rootfs. Mounts no longer
-require shell scripts or mount utilities inside the rootfs. The parent still
-uses util-linux `unshare` to create namespaces and configure UID/GID maps.
+Wisp performs namespace creation, UID/GID mapping, mount setup, `pivot_root`,
+hardening, and execution directly in Rust with no external host utilities or
+shell scripts inside the rootfs. Setup runs before changing roots, so a
+glibc-linked `wisp` can prepare an Alpine/musl rootfs.
 
 Every normal run and `--check` requires all four protections below. There is no
 option that silently disables a protection. `--check` performs the native setup
@@ -14,11 +13,13 @@ and hardening and then exits without executing any rootfs program.
 
 1. The parent installs catchable-signal handlers and configures a cgroup and
    temporary overlay directories.
-2. The forked child requests SIGKILL if its parent dies, checks the parent PID to
-   cover the setup race, and joins the cgroup before executing `unshare`.
-3. `unshare` starts the Rust setup child as PID 1 in the new namespaces,
-   including a fresh network namespace. It verifies isolated interfaces/routes
-   before filesystem setup and again after hardening.
+2. The forked helper requests SIGKILL if its parent dies, checks the parent PID to
+   cover the setup race, joins the cgroup, and closes inherited descriptors
+   above 2 before calling `unshare(2)` and writing `/proc/self/{setgroups,uid_map,gid_map}`.
+3. The helper forks PID 1 in the new namespaces (including a fresh network
+   namespace), completes a handshake confirming SIGKILL parent-death protection,
+   and verifies isolated interfaces/routes before filesystem setup and again
+   after hardening.
 4. The child mounts the read-only base, overlay, procfs, and minimal devices.
 5. It pivots into the overlay and detaches the old host root.
 6. It rejects directory/socket descriptors in standard streams and closes all inherited

@@ -1,13 +1,6 @@
 use crate::{cli::Limits, linux as sys};
 use std::{fs::{self, File, OpenOptions}, io::{self, Read, Seek, SeekFrom},
-    os::{fd::AsRawFd, unix::process::CommandExt},
-    path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
-
-unsafe extern "C" {
-    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
-    fn getppid() -> std::ffi::c_int;
-    fn write(fd: std::ffi::c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
-}
+    os::fd::AsRawFd, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 pub struct Cgroup { path: PathBuf }
 
@@ -117,33 +110,9 @@ impl Cgroup {
         Ok(())
     }
 
-    fn membership_file(&self) -> Result<File, String> {
+    pub fn membership_file(&self) -> Result<File, String> {
         OpenOptions::new().write(true).open(self.path.join("cgroup.procs"))
             .map_err(|e| format!("cannot open cgroup.procs for child assignment: {e}"))
-    }
-
-    pub fn attach_before_exec(&self, command: &mut Command) -> Result<(), String> {
-        let membership = self.membership_file()?;
-        let parent_pid = std::process::id() as i32;
-        // Command::spawn's error pipe synchronizes the parent with this callback.
-        // The forked child joins the configured group before execing ANY setup
-        // utility. Only direct Linux syscall wrappers and stack values are
-        // used after fork; no allocation or general Rust runtime work occurs.
-        unsafe {
-            command.pre_exec(move || {
-                // Kill this helper if its supervising wisp dies, including
-                // SIGKILL. Check getppid to cover death before prctl was set.
-                if prctl(1, 9_u64, 0_u64, 0_u64, 0_u64) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if getppid() != parent_pid { return Err(io::Error::from_raw_os_error(32)); }
-                let count = write(membership.as_raw_fd(), b"0".as_ptr().cast(), 1);
-                if count == 1 { Ok(()) }
-                else if count < 0 { Err(io::Error::last_os_error()) }
-                else { Err(io::Error::from_raw_os_error(5)) }
-            });
-        }
-        Ok(())
     }
 
     pub fn kill(&self) -> Result<(), String> {

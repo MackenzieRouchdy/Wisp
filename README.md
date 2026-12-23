@@ -41,7 +41,7 @@ sequenceDiagram
     Parent->>Child: Spawn setup helper
     activate Child
     Child->>Child: Helper joins cgroup before setup
-    Child->>Child: unshare: create namespaces<br/>and UID/GID maps
+    Child->>Child: unshare(2): create namespaces<br/>and write UID/GID maps
     Child->>Child: Fork sandbox setup child as PID 1
     Child->>Child: Mount overlayfs, private /proc<br/>and minimal /dev
     Child->>Child: pivot_root and detach old host root
@@ -59,16 +59,17 @@ sequenceDiagram
     deactivate Parent
 ```
 
-The helper joins the cgroup before executing `unshare`, so resource limits
-cover setup as well as the command. `unshare` creates the namespaces and UID/GID
-maps, then forks the Rust setup child. `exec` replaces that child's program;
+The helper joins the cgroup before calling `unshare(2)`, so resource limits
+cover setup as well as the command. The helper creates all namespaces and writes
+the UID/GID maps directly in Rust, then forks PID 1 (without spawning an
+external `unshare` binary or re-execing Wisp). `exec` replaces PID 1's program;
 it preserves the same process and restrictions. All processes share the host
 Linux kernel.
 
 ## Build and check
 
-Requires Linux on ARM64 or x86-64, Rust 1.85+, and util-linux `unshare`.
-Real-kernel testing has been performed on ARM64 only.
+Requires Linux on ARM64 or x86-64 and Rust 1.85+ (zero external crates or host
+sandbox utilities). Real-kernel testing has been performed on ARM64 only.
 
 ```sh
 cargo build --release

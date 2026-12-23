@@ -29,7 +29,7 @@ the case count is not a count of all possible attacks.
   cgroups, `cgroup.kill`, swap limits, OOM grouping, and the queried statistics.
 - `no_new_privs`, capability/securebits operations, `close_range`, seccomp BPF,
   and Landlock ABI 5 or newer.
-- Python 3.9+, Cargo/Rust (edition 2024 support), util-linux `unshare`, a C
+- Python 3.9+, Cargo/Rust (edition 2024 support), a C
   compiler with static libc and pthread support, and a trusted Alpine rootfs
   with BusyBox/nslookup. The runtime itself does not require Alpine, but these
   fixtures and assertions do.

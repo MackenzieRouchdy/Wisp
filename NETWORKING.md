@@ -19,9 +19,9 @@ using `/etc/hosts` can still work; it does not establish network connectivity.
 
 ## Checks before execution
 
-The parent includes `--net` in the required `unshare` options and passes its own
-network namespace identifier to the Rust setup child. Before mount setup, the
-child verifies that its namespace differs from the parent's. It inspects its
+The namespace helper passes `CLONE_NEWNET` to `unshare(2)` and keeps the
+parent's network namespace identifier for PID 1. Before mount setup, PID 1
+verifies that its namespace differs from the parent's. It inspects its
 own `/proc/self/net/dev`, checks that the only interface is `lo`, queries its
 flags with `SIOCGIFFLAGS`, and requires loopback to be down and the IPv4 route
 table to be empty. It repeats these checks after hardening and before executing

@@ -32,7 +32,7 @@ def require_environment(args):
         raise RuntimeError('requires Linux ARM64 or x86-64; kernel execution has been validated on ARM64')
     if sys.flags.optimize:
         raise RuntimeError('do not use Python -O or PYTHONOPTIMIZE: assertions must be enabled')
-    required = ['cc', 'unshare']
+    required = ['cc']
     if args.binary is None:
         required += ['cargo', 'rustc']
     if args.cgroup_parent is None and not args.delegated_stage:
