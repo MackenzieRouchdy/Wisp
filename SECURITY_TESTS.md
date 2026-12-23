@@ -17,7 +17,7 @@ No sudo, system service, persistent controller changes, or external network
 service is required. The transient service has a two-minute watchdog and is
 collected after completion.
 
-A successful run currently reports 28 unit tests and 20 grouped kernel cases.
+A successful run currently reports 31 unit tests and 21 grouped kernel cases.
 The grouped cases contain multiple assertions and syscall/path/socket checks;
 the case count is not a count of all possible attacks.
 
@@ -84,6 +84,7 @@ cargo test --bin wisp
 | File descriptors/environment | Extra inherited file/socket descriptors closed; socket stdio rejected; host environment sentinel removed |
 | Filesystem policy | Writes/truncate/remove/rename outside allowed paths denied, including symlink and traversal attempts; explicitly granted writable paths work |
 | Invocation | Arguments remain literal; stdin works; command and missing-executable statuses propagate |
+| Workdir, env, and JSON reports | `--workdir` enters existing sandbox dirs and fails closed on missing ones; repeatable `--env` sets explicit values without leaking host env; `--stats-json` and `--report` emit structured JSON for normal exit, exports, OOM, and timeout while refusing symlink report paths |
 | Devices and overlay | Exactly four working devices; changes disappear; complete base fixture contents/modes remain unchanged |
 | Input staging and export | Repeatable `--input` stages host files/dirs without mutating host sources (read-only outside writable paths); repeatable `--export` copies artifacts on normal exit, non-zero exit, and timeout, skips overlay whiteouts, sanitizes permissions, preserves safe relative symlinks, and skips export on `SIGTERM` |
 | Adversarial export | Absolute symlinks, relative escapes, multi-hop symlink chains, ancestor symlinks, FIFOs, sparse-file bombs (`--max-export-bytes`), and entry floods (`--max-export-files`) abort with full rollback |

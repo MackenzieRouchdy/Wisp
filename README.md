@@ -24,6 +24,10 @@ There are no published performance comparisons yet.
 - Cleanup on normal exit, timeout, INT/TERM/HUP, tested descendant containment
   after supervisor death, and `wisp --recover` using `flock`-locked run records
   to reclaim cgroups and backing storage left behind after `SIGKILL` or crashes.
+- Configurable `--workdir`, repeatable explicit `--env KEY=VALUE` (host env is
+  never inherited), and machine-readable JSON run summaries via `--stats-json`
+  or `--report PATH` (including OOM, timeout, signal, cgroup counters, and
+  export totals).
 - One-command security checks with disposable fixtures and JSON reports.
 - A latency benchmark runner for Wisp, nsjail, and bubblewrap, with raw JSON
   results and explicit policy differences; see [Benchmarks](BENCHMARKS.md).
@@ -106,10 +110,11 @@ Within that delegated environment:
 ```sh
 wisp --rootfs /path/to/alpine \
   --cgroup-parent /sys/fs/cgroup/path/to/delegated-group \
-  --memory 256MiB --swap 0 --pids 64 --cpu-percent 50 --timeout-ms 5000 \
+  --memory 256MiB --swap 0 --disk 256MiB --pids 64 --cpu-percent 50 --timeout-ms 5000 \
+  --workdir /workspace --env HOME=/tmp --env PYTHONUNBUFFERED=1 \
   --input /path/to/host/data:/inputs/data \
   --export /workspace:/path/to/host/out \
-  --net deny --stats -- /bin/sh -c 'cat /inputs/data > /workspace/result.txt'
+  --net deny --report /tmp/run.json -- /bin/sh -c 'cat /inputs/data > result.txt'
 ```
 
 `--input HOST:SANDBOX` copies host files or directories into a disposable
@@ -128,6 +133,13 @@ the exported tree.
 Writes are allowed under `/tmp` and `/workspace`. Use repeatable
 `--writable /sandbox/path` arguments to grant additional existing directories.
 These grants refer to paths inside the sandbox, not host bind mounts.
+Use `--workdir /sandbox/path` to set the initial working directory (default `/`)
+and repeatable `--env KEY=VALUE` options to pass explicit variables without
+inheriting the host environment. Use `--stats-json` (to stderr) or
+`--report PATH` (to a regular file, keeping stdout and stderr strictly workload
+output) for structured JSON summaries covering status (`exited`, `oom`,
+`timeout`, `interrupted`, `signaled`, `error`), wall-clock time, cgroup
+counters, and export byte/entry counts.
 
 Replace the workload with `--check` to exercise setup and all required controls
 without executing a rootfs program. Run `wisp --recover [--state-dir PATH]` to
@@ -138,12 +150,13 @@ mode.
 
 ## Status and limits
 
-The current suite passes **28 unit tests and 20 grouped real-kernel cases** on
+The current suite passes **31 unit tests and 21 grouped real-kernel cases** on
 ARM64 Linux. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
 bytes and inodes), selected forbidden syscalls, path restrictions, host
-file/proc visibility, input staging, bounded artifact export and symlink-escape
-rejection, networking, interruption, and crash recovery. Full coverage is
-documented rather than implied by the case count.
+file/proc visibility, workdir/env/JSON reporting, input staging, bounded
+artifact export and symlink-escape rejection, networking, interruption, and
+crash recovery. Full coverage is documented rather than implied by the case
+count.
 
 Wisp does not protect against Linux kernel vulnerabilities. It has not received
 an independent security review. The syscall profile is a denylist; Landlock

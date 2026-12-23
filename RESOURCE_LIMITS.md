@@ -23,12 +23,16 @@ cargo run -- --rootfs /path/to/alpine \
 | `--cgroup-parent` | Current cgroup | Delegated directory where a per-run child cgroup is created |
 | `--state-dir` | `$XDG_RUNTIME_DIR/wisp` or `/tmp/wisp-state-$UID` | Private `0700` directory storing `flock`-locked crash-recovery records |
 | `--writable` | `/tmp`, `/workspace` | Grant additional writable sandbox directories (repeatable) |
+| `--workdir` | `/` | Initial working directory inside the sandbox (must exist) |
+| `--env` | `PATH`, `LANG=C` | Set an explicit sandbox `KEY=VALUE` variable (repeatable; host env is never inherited) |
 | `--input` | None | Stage a host file or directory into the overlay (`HOST:SANDBOX`, repeatable) |
 | `--export` | None | Copy sandbox overlay artifacts out after exit or timeout (`SANDBOX:HOST`, repeatable) |
 | `--max-export-bytes` | `256MiB` | Total regular-file bytes allowed across all `--export` destinations |
 | `--max-export-files` | `4096` | Total entries (files, directories, symlinks) allowed across all `--export` destinations |
 | `--net` | `deny` | Require a fresh disconnected network namespace; only deny is supported |
-| `--stats` | Off | Print memory peak, memory/PID events, and CPU counters to stderr |
+| `--stats` | Off | Print human-readable cgroup usage/events to stderr after exit |
+| `--stats-json` | Off | Print structured JSON run summary (status, OOM/timeout, cgroup, exports) to stderr |
+| `--report` | None | Write structured JSON run summary to a regular file (refuses symlinks/overlaps) |
 | `--recover` | Off | Reclaim orphaned cgroups and backing storage from crashed/`SIGKILL`ed runs |
 
 Memory, swap, and disk accept integer bytes or the case-sensitive suffixes
@@ -141,6 +145,8 @@ prerequisites, coverage, reports, and existing-delegation options.
 
 Exit statuses are the workload's status, `124` for timeout, `125` for wisp
 errors, `128 + signal` for handled interruption, and `2` for invalid CLI
-arguments. `--stats` prints to stderr; stdout remains the workload's.
+arguments. `--stats` and `--stats-json` print to stderr (and cannot be
+combined); `--report PATH` writes JSON to a file so both stdout and stderr
+remain the workload's.
 
 Kernel reference: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html

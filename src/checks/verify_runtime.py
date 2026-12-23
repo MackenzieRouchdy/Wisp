@@ -129,6 +129,83 @@ def run_checks(binary, base, parent):
             invoke(['/bin/sh', '-c', 'exit 42'], expected=42)
             invoke(['/missing-command'], expected=127)
             passed('namespaces, arguments, stdin, and exit statuses')
+
+            # --workdir, --env, --stats-json, and --report structured JSON output.
+            os.environ['SANDBOX_HOST_SECRET_TEST'] = 'must not leak'
+            try:
+                p = invoke(
+                    ['/bin/sh', '-ec', 'printf "%s|%s|%s|%s|%s|%s" "$(pwd)" "$HOME" "$EXPR" "${EMPTY-unset}" "$LANG" "${SANDBOX_HOST_SECRET_TEST-clean}"'],
+                    flags=['--workdir', '/workspace', '--env', 'HOME=/tmp', '--env', 'EXPR=a=b=c',
+                           '--env', 'EMPTY=', '--env', 'LANG=C.UTF-8'],
+                )
+                assert p.stdout == '/workspace|/tmp|a=b=c||C.UTF-8|clean', p.stdout
+            finally:
+                del os.environ['SANDBOX_HOST_SECRET_TEST']
+            assert 'MUST_NOT_EXECUTE' not in invoke(
+                ['/bin/sh', '-c', 'echo MUST_NOT_EXECUTE'],
+                flags=['--workdir', '/missing-workdir'],
+                expected=125,
+            ).stdout
+            invoke(flags=['--workdir', '/missing-workdir', '--check'], expected=125)
+            rep_dir = Path(temporary) / 'report-test'
+            rep_dir.mkdir()
+            rep_ok = rep_dir / 'ok.json'
+            rep_export = rep_dir / 'exported.txt'
+            p = suite.execute(
+                [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--workdir', '/workspace', '--export', f'/workspace/out.txt:{rep_export}',
+                 '--report', str(rep_ok), '--', '/bin/sh', '-ec', 'printf "hello" > out.txt; printf "pure-stdout"'],
+                capture_output=True, text=True, timeout=8,
+            )
+            assert p.returncode == 0 and p.stdout == 'pure-stdout' and p.stderr == '', (p.returncode, p.stdout, p.stderr)
+            doc = json.loads(rep_ok.read_text())
+            assert doc['schema'] == 1 and doc['status'] == 'exited' and doc['exit_code'] == 0, doc
+            assert doc['timed_out'] is False and doc['oom_killed'] is False and doc['error'] is None, doc
+            assert doc['wall_ms'] >= 0 and doc['cgroup']['memory_peak_bytes'] > 0, doc
+            assert doc['exports'] == {'entries': 1, 'bytes': 5}, doc
+            assert rep_export.read_text() == 'hello'
+            p = suite.execute(
+                [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--stats-json', '--', '/bin/echo', 'stdout-only'],
+                capture_output=True, text=True, timeout=8,
+            )
+            assert p.returncode == 0 and p.stdout == 'stdout-only\n', (p.returncode, p.stdout, p.stderr)
+            stderr_doc = json.loads(p.stderr.strip())
+            assert stderr_doc['schema'] == 1 and stderr_doc['status'] == 'exited' and stderr_doc['exit_code'] == 0, stderr_doc
+            rep_oom = rep_dir / 'oom.json'
+            p = suite.execute(
+                [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--report', str(rep_oom), '--', '/bin/resource-probe', 'memory'],
+                capture_output=True, text=True, timeout=8,
+            )
+            assert p.returncode == 137, (p.returncode, p.stderr)
+            oom_doc = json.loads(rep_oom.read_text())
+            assert oom_doc['status'] == 'oom' and oom_doc['oom_killed'] is True and oom_doc['exit_code'] == 137, oom_doc
+            assert oom_doc['cgroup']['memory_events']['oom_kill'] > 0, oom_doc
+            rep_to = rep_dir / 'timeout.json'
+            p = suite.execute(
+                [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16',
+                 '--timeout-ms', '200', '--report', str(rep_to), '--', '/bin/resource-probe', 'cpu'],
+                capture_output=True, text=True, timeout=8,
+            )
+            assert p.returncode == 124, (p.returncode, p.stderr)
+            to_doc = json.loads(rep_to.read_text())
+            assert to_doc['status'] == 'timeout' and to_doc['timed_out'] is True and to_doc['exit_code'] == 124, to_doc
+            rep_link = rep_dir / 'symlink.json'
+            rep_link.symlink_to(host_marker)
+            p = suite.execute(
+                [str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                 '--state-dir', str(state_dir), '--report', str(rep_link), '--', '/bin/echo', 'MUST_NOT_EXECUTE'],
+                capture_output=True, text=True, timeout=8,
+            )
+            assert p.returncode == 125 and 'must not be a symlink' in p.stderr and 'MUST_NOT_EXECUTE' not in p.stdout
+            assert host_marker.read_text() == 'host sentinel: must not be visible in the sandbox'
+            assert not suite.groups() and not suite.storage()
+            passed('workdir, explicit env, and structured JSON reporting across exit, export, OOM, timeout, and symlink checks')
             invoke(['/bin/sh', '-c', '''set -eu
                 test "$(ls /dev)" = "$(printf 'null\nrandom\nurandom\nzero')"
                 for d in null zero random urandom; do test -c /dev/$d; done

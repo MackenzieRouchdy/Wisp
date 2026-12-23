@@ -1,4 +1,4 @@
-use crate::{hardening, linux as sys, network, signals};
+use crate::{cli::EnvVar, hardening, linux as sys, network, signals};
 use std::{
     env,
     ffi::OsString,
@@ -23,6 +23,8 @@ pub struct Spec<'a> {
     pub disk_inodes: u64,
     pub export_upper: bool,
     pub parent_network: &'a Path,
+    pub workdir: &'a Path,
+    pub env: &'a [EnvVar],
     pub writable: &'a [PathBuf],
     pub check: bool,
     pub command: &'a [OsString],
@@ -400,16 +402,25 @@ fn setup_and_exec(spec: &Spec<'_>, upper_sock: Option<OwnedFd>) -> Result<(), St
 
     hardening::apply(spec.writable)?;
     network::verify(spec.parent_network)?;
+    if spec.workdir != Path::new("/") {
+        contextual(
+            env::set_current_dir(spec.workdir),
+            &format!("enter workdir {}", spec.workdir.display()),
+        )?;
+    }
     if spec.check {
         return Ok(());
     }
     // Never execute workload code before every required protection succeeds.
-    let error = Command::new(&spec.command[0])
-        .args(&spec.command[1..])
+    let mut cmd = Command::new(&spec.command[0]);
+    cmd.args(&spec.command[1..])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LANG", "C")
-        .exec();
+        .env("LANG", "C");
+    for entry in spec.env {
+        cmd.env(&entry.key, &entry.value);
+    }
+    let error = cmd.exec();
     // Match shell conventions without treating a missing workload as a setup
     // failure. Exit directly via _exit so parent cleanup never runs.
     eprintln!("wisp: cannot execute {:?}: {error}", spec.command[0]);

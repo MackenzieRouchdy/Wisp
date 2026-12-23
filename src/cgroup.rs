@@ -1,6 +1,48 @@
 use crate::{cli::Limits, linux as sys};
-use std::{fs::{self, File, OpenOptions}, io::{self, Read, Seek, SeekFrom},
-    os::fd::AsRawFd, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CgroupStats {
+    pub memory_peak_bytes: u64,
+    pub memory_events: BTreeMap<String, u64>,
+    pub pids_events: BTreeMap<String, u64>,
+    pub cpu_stat: BTreeMap<String, u64>,
+    pub raw_text: String,
+}
+
+impl CgroupStats {
+    pub fn oom_killed(&self) -> bool {
+        self.memory_events.get("oom_kill").copied().unwrap_or(0) > 0
+            || self.memory_events.get("oom_group_kill").copied().unwrap_or(0) > 0
+    }
+}
+
+fn parse_kv_u64(text: &str, name: &str) -> Result<BTreeMap<String, u64>, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let key = parts
+            .next()
+            .ok_or_else(|| format!("malformed line in {name}"))?;
+        let val = parts
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| format!("invalid counter for {key} in {name}"))?;
+        map.insert(key.to_owned(), val);
+    }
+    Ok(map)
+}
 
 pub struct Cgroup { path: PathBuf }
 
@@ -120,13 +162,40 @@ impl Cgroup {
             .map_err(|e| format!("cannot kill sandbox cgroup: {e}"))
     }
 
-    pub fn stats(&self) -> Result<String, String> {
-        let mut result = String::new();
-        for name in ["memory.peak", "memory.events", "pids.events", "cpu.stat"] {
-            let value = fs::read_to_string(self.path.join(name)).map_err(|e| format!("cannot read {name}: {e}"))?;
-            result.push_str(&format!("{name}: {}\n", value.trim().replace('\n', "; ")));
+    pub fn read_stats(&self) -> Result<CgroupStats, String> {
+        let peak_raw = fs::read_to_string(self.path.join("memory.peak"))
+            .map_err(|e| format!("cannot read memory.peak: {e}"))?;
+        let mem_raw = fs::read_to_string(self.path.join("memory.events"))
+            .map_err(|e| format!("cannot read memory.events: {e}"))?;
+        let pids_raw = fs::read_to_string(self.path.join("pids.events"))
+            .map_err(|e| format!("cannot read pids.events: {e}"))?;
+        let cpu_raw = fs::read_to_string(self.path.join("cpu.stat"))
+            .map_err(|e| format!("cannot read cpu.stat: {e}"))?;
+
+        let memory_peak_bytes = peak_raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid memory.peak value: {}", peak_raw.trim()))?;
+        let memory_events = parse_kv_u64(&mem_raw, "memory.events")?;
+        let pids_events = parse_kv_u64(&pids_raw, "pids.events")?;
+        let cpu_stat = parse_kv_u64(&cpu_raw, "cpu.stat")?;
+
+        let mut raw_text = String::new();
+        for (name, value) in [
+            ("memory.peak", &peak_raw),
+            ("memory.events", &mem_raw),
+            ("pids.events", &pids_raw),
+            ("cpu.stat", &cpu_raw),
+        ] {
+            raw_text.push_str(&format!("{name}: {}\n", value.trim().replace('\n', "; ")));
         }
-        Ok(result)
+        Ok(CgroupStats {
+            memory_peak_bytes,
+            memory_events,
+            pids_events,
+            cpu_stat,
+            raw_text,
+        })
     }
 
     pub fn stop(&self) -> Result<(), String> {

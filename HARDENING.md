@@ -34,7 +34,10 @@ and hardening and then exits without executing any rootfs program.
     restriction, then executes the requested command.
 
 The child starts with a clean environment containing only a fixed `PATH` and
-`LANG=C`. The parent does not receive these restrictions. Stdin/stdout/stderr are
+`LANG=C`, plus any explicit `--env KEY=VALUE` overrides supplied by the caller
+(host environment variables are never inherited). The initial working directory
+is `/` unless `--workdir /sandbox/path` selects an existing directory inside the
+pivoted rootfs. The parent does not receive these restrictions. Stdin/stdout/stderr are
 intentionally inherited; they can carry access granted by the caller, such as
 an already-open output file. Socket streams are rejected to prevent inherited
 host connectivity. Do not supply sensitive descriptors as streams.

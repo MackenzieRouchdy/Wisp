@@ -22,6 +22,12 @@ const MAX_DEPTH: usize = 64;
 const MAX_SYMLINK_HOPS: usize = 40;
 const COPY_CHUNK_BYTES: usize = 32 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStats {
+    pub entries: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedExport {
     pub sandbox: PathBuf,
@@ -974,9 +980,9 @@ pub fn export_all(
     inputs_dir: Option<&Path>,
     limits: &ExportLimits,
     allow_missing: bool,
-) -> Result<(), String> {
+) -> Result<ExportStats, String> {
     if exports.is_empty() {
-        return Ok(());
+        return Ok(ExportStats::default());
     }
     let mut budget = Budget::new(limits);
     let mut completed: Vec<&PreparedExport> = Vec::new();
@@ -989,7 +995,10 @@ pub fn export_all(
         }
         completed.push(export);
     }
-    Ok(())
+    Ok(ExportStats {
+        entries: limits.max_files - budget.remaining_files,
+        bytes: limits.max_bytes - budget.remaining_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1006,7 +1015,7 @@ mod tests {
         rootfs: &Path,
         limits: &ExportLimits,
         allow_missing: bool,
-    ) -> Result<(), String> {
+    ) -> Result<ExportStats, String> {
         let fd = sys::openat_fd(
             None,
             upper_root.as_os_str(),

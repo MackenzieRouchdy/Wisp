@@ -5,6 +5,7 @@ mod child;
 mod hardening;
 mod linux;
 mod network;
+mod report;
 mod signals;
 mod state;
 
@@ -73,6 +74,7 @@ impl Drop for RunDirectory {
 }
 
 fn run(config: Config) -> Result<ExitStatus, String> {
+    let started = Instant::now();
     let signals = signals::Guard::install()?;
     // Canonicalization also makes paths beginning with '-' safe for mount.
     let rootfs = fs::canonicalize(&config.rootfs)
@@ -89,171 +91,254 @@ fn run(config: Config) -> Result<ExitStatus, String> {
     }
 
     let prepared_exports = artifacts::validate_exports(&config.exports, &config.inputs, &rootfs)?;
-    let cgroup_parent = cgroup::resolve_parent(config.cgroup_parent.as_deref())?;
+    let prepared_report = config
+        .report
+        .as_deref()
+        .map(|path| report::validate_path(path, &rootfs, &config.inputs, &prepared_exports))
+        .transpose()?;
+    let want_stats = config.stats || config.stats_json || prepared_report.is_some();
     let run_id = generate_run_id()?;
-    // Use /tmp so the overlay option paths contain no commas or colons.
-    let run_dir = PathBuf::from("/tmp").join(&run_id);
-    let cgroup_path = cgroup_parent.join(&run_id);
-    // Record and flock state BEFORE creating the run directory or cgroup so any
-    // SIGKILL or crash after this point can be recovered by `wisp --recover`.
-    let record = state::RunRecord::create(
-        config.state_dir.as_deref(),
-        &run_id,
-        &run_dir,
-        &cgroup_path,
-    )?;
+    let mut interrupted_signal: Option<i32> = None;
+    let mut timed_out = false;
+    let mut collected_stats: Option<cgroup::CgroupStats> = None;
+    let mut export_stats = artifacts::ExportStats::default();
 
-    let outcome = (|| -> Result<ExitStatus, String> {
-        let has_inputs = !config.inputs.is_empty();
-        let mut directory = RunDirectory::create_at(run_dir.clone(), has_inputs)?;
-        let inputs_dir = has_inputs.then(|| directory.0.join("inputs"));
-        if let Some(ref inputs_root) = inputs_dir {
-            artifacts::stage_inputs(
-                &config.inputs,
-                inputs_root,
-                &rootfs,
-                &config.writable,
-            )?;
-        }
-        let group = cgroup::Cgroup::create_in(&cgroup_parent, &run_id, &config.limits)?;
-        let parent_network = network::namespace_id()?;
-        let membership = group.membership_file()?;
-        let deadline = Instant::now() + config.limits.timeout;
-        if let Some(signal) = signals.pending() {
+    let run_result = (|| -> Result<ExitStatus, String> {
+        let cgroup_parent = cgroup::resolve_parent(config.cgroup_parent.as_deref())?;
+        // Use /tmp so the overlay option paths contain no commas or colons.
+        let run_dir = PathBuf::from("/tmp").join(&run_id);
+        let cgroup_path = cgroup_parent.join(&run_id);
+        // Record and flock state BEFORE creating the run directory or cgroup so any
+        // SIGKILL or crash after this point can be recovered by `wisp --recover`.
+        let record = state::RunRecord::create(
+            config.state_dir.as_deref(),
+            &run_id,
+            &run_dir,
+            &cgroup_path,
+        )?;
+
+        let outcome = (|| -> Result<ExitStatus, String> {
+            let has_inputs = !config.inputs.is_empty();
+            let mut directory = RunDirectory::create_at(run_dir.clone(), has_inputs)?;
+            let inputs_dir = has_inputs.then(|| directory.0.join("inputs"));
+            if let Some(ref inputs_root) = inputs_dir {
+                artifacts::stage_inputs(
+                    &config.inputs,
+                    inputs_root,
+                    &rootfs,
+                    &config.writable,
+                )?;
+            }
+            let group = cgroup::Cgroup::create_in(&cgroup_parent, &run_id, &config.limits)?;
+            let parent_network = network::namespace_id()?;
+            let membership = group.membership_file()?;
+            let deadline = Instant::now() + config.limits.timeout;
+            if let Some(signal) = signals.pending() {
+                interrupted_signal = Some(signal);
+                group.cleanup()?;
+                directory.cleanup()?;
+                return Ok(ExitStatus::from_raw((128 + signal) << 8));
+            }
+            let export_upper = !config.check && !prepared_exports.is_empty();
+            let spec = child::Spec {
+                rootfs: &rootfs,
+                run_dir: &directory.0,
+                has_inputs,
+                disk: config.limits.disk,
+                disk_inodes: config.limits.disk_inodes,
+                export_upper,
+                parent_network: &parent_network,
+                workdir: &config.workdir,
+                env: &config.env,
+                writable: &config.writable,
+                check: config.check,
+                command: &config.command,
+            };
+            let (helper_pid, upper_sock) = child::spawn_native(&spec, membership)?;
+            directory.1 = false;
+            let pidfd = linux::pidfd_open(helper_pid as u32)
+                .map_err(|err| format!("cannot open pidfd for sandbox child: {err}"))?;
+            let mut reaped = false;
+            let result = (|| -> Result<ExitStatus, String> {
+                let mut fds = [
+                    linux::PollFd {
+                        fd: pidfd.as_raw_fd(),
+                        events: linux::POLLIN,
+                        revents: 0,
+                    },
+                    linux::PollFd {
+                        fd: signals.wake_fd().as_raw_fd(),
+                        events: linux::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                loop {
+                    if let Some(signal) = signals.pending() {
+                        interrupted_signal = Some(signal);
+                        group.kill()?;
+                        linux::waitpid_checked(helper_pid, 0)
+                            .map_err(|e| format!("cannot reap interrupted child: {e}"))?;
+                        reaped = true;
+                        eprintln!("wisp: interrupted by signal {signal}");
+                        return Ok(ExitStatus::from_raw((128 + signal) << 8));
+                    }
+                    if let Some(raw_status) = linux::waitpid_checked(helper_pid, linux::WNOHANG)
+                        .map_err(|e| format!("cannot wait for child: {e}"))?
+                    {
+                        reaped = true;
+                        return Ok(ExitStatus::from_raw(raw_status));
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        timed_out = true;
+                        group.kill()?;
+                        linux::waitpid_checked(helper_pid, 0)
+                            .map_err(|e| format!("cannot reap timed-out child: {e}"))?;
+                        reaped = true;
+                        eprintln!("wisp: wall-clock timeout exceeded");
+                        return Ok(ExitStatus::from_raw(124 << 8));
+                    }
+                    let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                    match linux::poll_fds(&mut fds, timeout_ms) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(format!("cannot poll sandbox child: {err}")),
+                    }
+                }
+            })();
+            // Kill remaining descendants and verify the cgroup is empty before reading
+            // exported artifacts or removing backing files.
+            group.stop()?;
+            directory.1 = true;
+            // Receive the pinned tmpfs upper_fd (if exports were requested) now that
+            // all sandbox processes are dead so the socket peer is guaranteed closed.
+            let upper_fd = if export_upper && interrupted_signal.is_none() {
+                match upper_sock {
+                    Some(sock) => linux::recv_fd(sock.as_fd())
+                        .map_err(|e| format!("receive overlay upper descriptor: {e}"))?,
+                    None => None,
+                }
+            } else {
+                drop(upper_sock);
+                None
+            };
+            let stats_res = if want_stats {
+                Some(group.read_stats())
+            } else {
+                None
+            };
             group.cleanup()?;
+            if !reaped {
+                let _ = linux::waitpid_checked(helper_pid, 0);
+            }
+            if let Some(Ok(parsed)) = stats_res.as_ref() {
+                collected_stats = Some(parsed.clone());
+            }
+            let export_result = if export_upper && interrupted_signal.is_none() {
+                match (&result, upper_fd) {
+                    (Ok(status), Some(fd)) => {
+                        let res = artifacts::export_all(
+                            &prepared_exports,
+                            fd.as_fd(),
+                            &rootfs,
+                            inputs_dir.as_deref(),
+                            &config.export_limits,
+                            !status.success(),
+                        );
+                        drop(fd);
+                        match res {
+                            Ok(counts) => {
+                                export_stats = counts;
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    (Ok(status), None) if status.success() => {
+                        Err("overlay upper directory unavailable for export".into())
+                    }
+                    _ => Ok(()),
+                }
+            } else {
+                drop(upper_fd);
+                Ok(())
+            };
             directory.cleanup()?;
-            return Ok(ExitStatus::from_raw((128 + signal) << 8));
-        }
-        let export_upper = !config.check && !prepared_exports.is_empty();
-        let spec = child::Spec {
-            rootfs: &rootfs,
-            run_dir: &directory.0,
-            has_inputs,
-            disk: config.limits.disk,
-            disk_inodes: config.limits.disk_inodes,
-            export_upper,
-            parent_network: &parent_network,
-            writable: &config.writable,
-            check: config.check,
-            command: &config.command,
-        };
-        let (helper_pid, upper_sock) = child::spawn_native(&spec, membership)?;
-        directory.1 = false;
-        let pidfd = linux::pidfd_open(helper_pid as u32)
-            .map_err(|err| format!("cannot open pidfd for sandbox child: {err}"))?;
-        let mut interrupted = false;
-        let mut reaped = false;
-        let result = (|| -> Result<ExitStatus, String> {
-            let mut fds = [
-                linux::PollFd {
-                    fd: pidfd.as_raw_fd(),
-                    events: linux::POLLIN,
-                    revents: 0,
-                },
-                linux::PollFd {
-                    fd: signals.wake_fd().as_raw_fd(),
-                    events: linux::POLLIN,
-                    revents: 0,
-                },
-            ];
-            loop {
-                if let Some(signal) = signals.pending() {
-                    interrupted = true;
-                    group.kill()?;
-                    linux::waitpid_checked(helper_pid, 0)
-                        .map_err(|e| format!("cannot reap interrupted child: {e}"))?;
-                    reaped = true;
-                    eprintln!("wisp: interrupted by signal {signal}");
-                    return Ok(ExitStatus::from_raw((128 + signal) << 8));
-                }
-                if let Some(raw_status) = linux::waitpid_checked(helper_pid, linux::WNOHANG)
-                    .map_err(|e| format!("cannot wait for child: {e}"))?
-                {
-                    reaped = true;
-                    return Ok(ExitStatus::from_raw(raw_status));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    group.kill()?;
-                    linux::waitpid_checked(helper_pid, 0)
-                        .map_err(|e| format!("cannot reap timed-out child: {e}"))?;
-                    reaped = true;
-                    eprintln!("wisp: wall-clock timeout exceeded");
-                    return Ok(ExitStatus::from_raw(124 << 8));
-                }
-                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-                match linux::poll_fds(&mut fds, timeout_ms) {
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => return Err(format!("cannot poll sandbox child: {err}")),
+            if let Some(stats_res) = stats_res {
+                let parsed = stats_res?;
+                if config.stats {
+                    eprintln!("{}", parsed.raw_text);
                 }
             }
+            export_result?;
+            let status = result?;
+            if config.check && status.success() {
+                eprintln!("wisp: preflight checks passed");
+            }
+            Ok(status)
         })();
-        // Kill remaining descendants and verify the cgroup is empty before reading
-        // exported artifacts or removing backing files.
-        group.stop()?;
-        directory.1 = true;
-        // Receive the pinned tmpfs upper_fd (if exports were requested) now that
-        // all sandbox processes are dead so the socket peer is guaranteed closed.
-        let upper_fd = if export_upper && !interrupted {
-            match upper_sock {
-                Some(sock) => linux::recv_fd(sock.as_fd())
-                    .map_err(|e| format!("receive overlay upper descriptor: {e}"))?,
-                None => None,
+
+        // Remove the state record ONLY if both cgroup and backing storage are gone.
+        // If cleanup failed (e.g. unkillable tasks), retain the record for `wisp --recover`.
+        if !cgroup_path.exists() && !run_dir.exists() {
+            let remove_res = record.remove();
+            if outcome.is_ok() {
+                remove_res?;
             }
-        } else {
-            drop(upper_sock);
-            None
-        };
-        let stats = if config.stats { Some(group.stats()) } else { None };
-        group.cleanup()?;
-        if !reaped {
-            let _ = linux::waitpid_checked(helper_pid, 0);
         }
-        let export_result = if export_upper && !interrupted {
-            match (&result, upper_fd) {
-                (Ok(status), Some(fd)) => {
-                    let res = artifacts::export_all(
-                        &prepared_exports,
-                        fd.as_fd(),
-                        &rootfs,
-                        inputs_dir.as_deref(),
-                        &config.export_limits,
-                        !status.success(),
-                    );
-                    drop(fd);
-                    res
-                }
-                (Ok(status), None) if status.success() => {
-                    Err("overlay upper directory unavailable for export".into())
-                }
-                _ => Ok(()),
-            }
-        } else {
-            drop(upper_fd);
-            Ok(())
-        };
-        directory.cleanup()?;
-        if let Some(stats) = stats {
-            eprintln!("{}", stats?);
-        }
-        export_result?;
-        let status = result?;
-        if config.check && status.success() {
-            eprintln!("wisp: preflight checks passed");
-        }
-        Ok(status)
+        outcome
     })();
 
-    // Remove the state record ONLY if both cgroup and backing storage are gone.
-    // If cleanup failed (e.g. unkillable tasks), retain the record for `wisp --recover`.
-    if !cgroup_path.exists() && !run_dir.exists() {
-        let remove_res = record.remove();
-        if outcome.is_ok() {
-            remove_res?;
+    if config.stats_json || prepared_report.is_some() {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let oom_killed = collected_stats
+            .as_ref()
+            .is_some_and(cgroup::CgroupStats::oom_killed);
+        let (status_str, exit_code, signal, error_msg) = match &run_result {
+            Err(err) => ("error", 125, None, Some(err.as_str())),
+            Ok(status) => {
+                if let Some(sig) = interrupted_signal {
+                    ("interrupted", 128 + sig, Some(sig), None)
+                } else if timed_out {
+                    ("timeout", 124, None, None)
+                } else if oom_killed {
+                    let code = status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(9));
+                    ("oom", code, status.signal(), None)
+                } else if let Some(sig) = status.signal() {
+                    ("signaled", 128 + sig, Some(sig), None)
+                } else {
+                    ("exited", status.code().unwrap_or(125), None, None)
+                }
+            }
+        };
+        let json = report::RunReport {
+            run_id: &run_id,
+            status: status_str,
+            exit_code,
+            signal,
+            timed_out,
+            oom_killed,
+            wall_ms,
+            error: error_msg,
+            cgroup: collected_stats.as_ref(),
+            exports: export_stats,
+        }
+        .to_json();
+        if config.stats_json {
+            eprintln!("{json}");
+        }
+        if let Some(ref rep) = prepared_report {
+            let write_res = rep.write(&json);
+            if run_result.is_ok() {
+                write_res?;
+            } else if let Err(err) = write_res {
+                eprintln!("wisp: {err}");
+            }
         }
     }
-    outcome
+    run_result
 }
 
 fn main() -> ExitCode {

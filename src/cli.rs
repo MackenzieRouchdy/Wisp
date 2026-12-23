@@ -20,12 +20,16 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --cpu-percent PERCENT    CPU quota; 100 = one CPU (default: 100)\n\
   --timeout-ms MS          Wall-clock limit including setup (default: 30000)\n\
   --writable PATH          Add a writable directory (repeatable; default: /tmp, /workspace)\n\
+  --workdir PATH           Initial working directory inside sandbox (default: /)\n\
+  --env KEY=VALUE          Set a sandbox environment variable (repeatable; host env is never inherited)\n\
   --input HOST:SANDBOX     Stage a host file/directory into the sandbox overlay (repeatable)\n\
   --export SANDBOX:HOST    Export a sandbox file/directory after exit or timeout (repeatable)\n\
   --max-export-bytes BYTES Maximum total bytes copied by --export (default: 256MiB)\n\
   --max-export-files COUNT Maximum total entries copied by --export (default: 4096)\n\
   --net deny              Isolate networking (default: deny; only supported mode)\n\
   --stats                  Print cgroup usage/events to stderr after exit\n\
+  --stats-json             Print structured JSON run summary to stderr after exit\n\
+  --report PATH            Write structured JSON run summary to PATH (refuses symlinks)\n\
   --check                  Exercise limits, filesystem, hardening, and network isolation\n\
   --recover                Clean up orphaned cgroups and backing storage from crashed/SIGKILLed runs\n\
   -h, --help               Show this help\n\
@@ -79,6 +83,12 @@ impl Default for ExportLimits {
     }
 }
 
+#[derive(Debug, PartialEq, Clone)]
+pub struct EnvVar {
+    pub key: OsString,
+    pub value: OsString,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Config {
     pub rootfs: PathBuf,
@@ -88,6 +98,10 @@ pub struct Config {
     pub limits: Limits,
     pub check: bool,
     pub stats: bool,
+    pub stats_json: bool,
+    pub report: Option<PathBuf>,
+    pub workdir: PathBuf,
+    pub env: Vec<EnvVar>,
     pub writable: Vec<PathBuf>,
     pub inputs: Vec<Transfer>,
     pub exports: Vec<Transfer>,
@@ -165,6 +179,24 @@ fn normalize_sandbox_path(path: &Path, flag: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+pub fn split_env(value: &OsString) -> Result<EnvVar, String> {
+    let raw = value.as_bytes();
+    if raw.contains(&0) {
+        return Err("--env contains a NUL byte".into());
+    }
+    let pos = raw
+        .iter()
+        .position(|&b| b == b'=')
+        .ok_or("--env requires KEY=VALUE")?;
+    if pos == 0 {
+        return Err("--env key must not be empty".into());
+    }
+    Ok(EnvVar {
+        key: OsString::from_vec(raw[..pos].to_vec()),
+        value: OsString::from_vec(raw[pos + 1..].to_vec()),
+    })
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
@@ -183,6 +215,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut check = false;
     let mut recover = false;
     let mut stats = false;
+    let mut stats_json = false;
+    let mut report = None;
+    let mut workdir = PathBuf::from("/");
+    let mut env_vars: Vec<EnvVar> = Vec::new();
     let mut saw_double_dash = false;
     let mut command = Vec::new();
     let mut writable = vec![PathBuf::from("/tmp"), PathBuf::from("/workspace")];
@@ -192,15 +228,17 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     while let Some(flag) = args.next() {
         if flag == "--" { saw_double_dash = true; command.extend(args); break; }
         let flag = flag.to_str().ok_or("option names must be UTF-8")?;
-        if !matches!(flag, "--writable" | "--input" | "--export") && !seen.insert(flag.to_owned()) {
+        if !matches!(flag, "--writable" | "--input" | "--export" | "--env") && !seen.insert(flag.to_owned()) {
             return Err(format!("duplicate option {flag}"));
         }
         match flag {
             "--check" => check = true,
             "--recover" => recover = true,
             "--stats" => stats = true,
+            "--stats-json" => stats_json = true,
             "--rootfs" | "--cgroup-parent" | "--state-dir" | "--memory" | "--swap" | "--disk" |
             "--disk-inodes" | "--pids" | "--cpu-percent" | "--timeout-ms" | "--writable" |
+            "--workdir" | "--env" | "--report" |
             "--input" | "--export" | "--max-export-bytes" | "--max-export-files" | "--net" => {
                 let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
                 if value.is_empty() || value == "--" { return Err(format!("missing value for {flag}")); }
@@ -216,6 +254,23 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                             return Err("--writable must be an absolute sandbox path without ..".into());
                         }
                         writable.push(path);
+                    }
+                    "--workdir" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--workdir path contains a NUL byte".into());
+                        }
+                        let path = PathBuf::from(value);
+                        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+                            return Err("--workdir must be an absolute sandbox path without ..".into());
+                        }
+                        workdir = path;
+                    }
+                    "--env" => env_vars.push(split_env(&value)?),
+                    "--report" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--report path contains a NUL byte".into());
+                        }
+                        report = Some(PathBuf::from(value));
                     }
                     "--input" => {
                         let (host, raw_sandbox) = split_pair(&value, flag, "HOST:SANDBOX")?;
@@ -267,6 +322,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         let disallowed = saw_double_dash
             || check
             || stats
+            || stats_json
+            || report.is_some()
+            || !env_vars.is_empty()
             || rootfs.is_some()
             || cgroup_parent.is_some()
             || !inputs.is_empty()
@@ -277,6 +335,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             return Err("--recover accepts only optional --state-dir".into());
         }
         return Ok(Action::Recover { state_dir });
+    }
+    if stats && stats_json {
+        return Err("--stats and --stats-json cannot be combined".into());
     }
     let rootfs = rootfs.ok_or("expected --rootfs <directory>")?;
     if check && !command.is_empty() { return Err("--check cannot be combined with a command".into()); }
@@ -291,6 +352,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         limits,
         check,
         stats,
+        stats_json,
+        report,
+        workdir,
+        env: env_vars,
         writable,
         inputs,
         exports,
@@ -421,4 +486,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parses_workdir_env_and_json_reporting() {
+        let config = parse_run(&[
+            "--rootfs",
+            "/base",
+            "--workdir",
+            "/workspace",
+            "--env",
+            "HOME=/tmp",
+            "--env",
+            "EXPR=a=b=c",
+            "--env",
+            "EMPTY=",
+            "--stats-json",
+            "--report",
+            "/tmp/run.json",
+            "--check",
+        ]);
+        assert_eq!(config.workdir, PathBuf::from("/workspace"));
+        assert_eq!(
+            config.env,
+            vec![
+                EnvVar {
+                    key: "HOME".into(),
+                    value: "/tmp".into()
+                },
+                EnvVar {
+                    key: "EXPR".into(),
+                    value: "a=b=c".into()
+                },
+                EnvVar {
+                    key: "EMPTY".into(),
+                    value: "".into()
+                },
+            ]
+        );
+        assert!(config.stats_json && !config.stats);
+        assert_eq!(config.report, Some(PathBuf::from("/tmp/run.json")));
+
+        let def = parse_run(&["--rootfs", "/base", "--check"]);
+        assert_eq!(def.workdir, PathBuf::from("/"));
+        assert!(def.env.is_empty());
+        assert!(!def.stats_json && def.report.is_none());
+
+        for args in [
+            vec!["--rootfs", "/base", "--workdir", "relative", "--check"],
+            vec!["--rootfs", "/base", "--workdir", "/workspace/../etc", "--check"],
+            vec!["--rootfs", "/base", "--workdir", "/tmp", "--workdir", "/workspace", "--check"],
+            vec!["--rootfs", "/base", "--env", "NOEQUALS", "--check"],
+            vec!["--rootfs", "/base", "--env", "=value", "--check"],
+            vec!["--rootfs", "/base", "--stats", "--stats-json", "--check"],
+            vec!["--rootfs", "/base", "--report", "/tmp/a.json", "--report", "/tmp/b.json", "--check"],
+            vec!["--recover", "--workdir", "/workspace"],
+            vec!["--recover", "--env", "FOO=bar"],
+            vec!["--recover", "--stats-json"],
+            vec!["--recover", "--report", "/tmp/a.json"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
 }
