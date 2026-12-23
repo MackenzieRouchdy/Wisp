@@ -386,16 +386,33 @@ impl Builder {
     }
 }
 
+/// Open the directory at sandbox path `sub` inside the overlay upper layer,
+/// one component at a time and never following a symlink.
+pub fn open_subtree(upper: BorrowedFd<'_>, sub: &Path) -> Result<OwnedFd, String> {
+    let mut dir = upper
+        .try_clone_to_owned()
+        .map_err(|e| format!("--export-rootfs: {e}"))?;
+    for component in sub.components() {
+        if let std::path::Component::Normal(name) = component {
+            dir = sys::openat_fd(Some(dir.as_fd()), name, sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW, 0)
+                .map_err(|e| format!("--export-rootfs: open {} in the sandbox changes: {e}", sub.display()))?;
+        }
+    }
+    Ok(dir)
+}
+
 fn open_dir(path: &Path) -> Result<OwnedFd, String> {
     sys::openat_fd(None, path.as_os_str(), sys::O_RDONLY | sys::O_DIRECTORY, 0)
         .map_err(|e| format!("--export-rootfs: open {}: {e}", path.display()))
 }
 
 /// Build the derived rootfs at `dest` (as returned by `validate_destination`).
+/// With no `rootfs`, only `inputs_dir` and `upper` are merged (used to collect
+/// one sandbox directory, such as a sandboxed `wisp import` result).
 /// On any error the partial output is removed and nothing appears at `dest`.
 pub fn build(
     dest: &Path,
-    rootfs: &Path,
+    rootfs: Option<&Path>,
     inputs_dir: Option<&Path>,
     upper: Option<BorrowedFd<'_>>,
     limits: &ExportLimits,
@@ -427,15 +444,23 @@ pub fn build(
             stats: RootfsExportStats { path: dest.to_path_buf(), ..Default::default() },
             dir_meta: HashMap::new(),
         };
-        let base = open_dir(rootfs)?;
-        let root_meta = File::from(base.try_clone().map_err(|e| format!("--export-rootfs: {e}"))?)
+        let base = rootfs.map(open_dir).transpose()?;
+        let root_fd = match (&base, upper) {
+            (Some(base), _) => base.try_clone(),
+            (None, Some(upper)) => upper.try_clone_to_owned(),
+            (None, None) => return Err("--export-rootfs: nothing to export".into()),
+        }
+        .map_err(|e| format!("--export-rootfs: {e}"))?;
+        let root_meta = File::from(root_fd)
             .metadata()
-            .map_err(|e| format!("--export-rootfs: stat --rootfs: {e}"))?;
+            .map_err(|e| format!("--export-rootfs: stat export root: {e}"))?;
         builder
             .dir_meta
             .insert(Vec::new(), (root_meta.mode() & 0o777, root_meta.modified().ok()));
         let mut rel = Vec::new();
-        builder.apply_dir(base.as_fd(), out.as_fd(), &mut rel, Layer::Base)?;
+        if let Some(base) = &base {
+            builder.apply_dir(base.as_fd(), out.as_fd(), &mut rel, Layer::Base)?;
+        }
         if let Some(inputs) = inputs_dir {
             let inputs = open_dir(inputs)?;
             builder.apply_dir(inputs.as_fd(), out.as_fd(), &mut rel, Layer::Inputs)?;
@@ -503,7 +528,7 @@ mod tests {
         let inputs = tmp.0.join("inputs");
         build(
             &dest,
-            &tmp.0.join("base"),
+            Some(&tmp.0.join("base")),
             inputs.exists().then_some(inputs.as_path()),
             Some(upper.as_fd()),
             limits,
@@ -599,7 +624,7 @@ mod tests {
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("keep"), "mine").unwrap();
         let upper = open_dir(&tmp.0.join("upper")).unwrap();
-        let err = build(&dest, &tmp.0.join("base"), None, Some(upper.as_fd()), &ExportLimits::rootfs_default())
+        let err = build(&dest, Some(&tmp.0.join("base")), None, Some(upper.as_fd()), &ExportLimits::rootfs_default())
             .unwrap_err();
         assert!(err.contains("move into place"), "{err}");
         assert_eq!(fs::read_to_string(dest.join("keep")).unwrap(), "mine");

@@ -12,6 +12,7 @@ pub const USAGE: &str = "Usage: wisp --rootfs <directory> [options] -- <command>
        wisp start --id <id> --rootfs <directory> [options]\n\
        wisp exec <id> [--state-dir PATH] [--workdir PATH] [--env KEY=VALUE]... [--timeout-ms MS] [--json] -- <command> [arguments...]\n\
        wisp stop <id> [--state-dir PATH] [--json]\n\
+       wisp import --image <path> --out <directory> [--ref NAME] [--json] [--report PATH] [limits]\n\
        wisp --recover [--state-dir <directory>]\n\
 \n\
 Options (all limits are enforced; unavailable features are errors):\n\
@@ -29,6 +30,7 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --readonly PATH          Protect a sandbox file/directory read-only via bind mount (repeatable)\n\
   --allow-cmd PATH         Restrict executable entrypoints and Landlock EXECUTE (repeatable)\n\
   --workdir PATH           Initial working directory inside sandbox (default: /)\n\
+  --image-config PATH      Use a wisp-image.json from wisp import for default env, workdir and command\n\
   --env KEY=VALUE          Set a sandbox environment variable (repeatable; host env is never inherited)\n\
   --input HOST:SANDBOX     Stage a host file/directory into the sandbox overlay (repeatable)\n\
   --export SANDBOX:HOST    Export a sandbox file/directory after exit or timeout (repeatable)\n\
@@ -56,6 +58,16 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --check                  Exercise limits, filesystem, hardening, and network isolation\n\
   --recover                Clean up orphaned cgroups, storage, and session sockets\n\
   -h, --help               Show this help\n\
+Import options (wisp import; images are read from disk, never pulled):\n\
+  --image PATH             OCI image layout directory, or a tar from docker save, podman save or an OCI layout\n\
+  --out DIR                Write DIR/rootfs and DIR/wisp-image.json (a repeat import of the same image does nothing)\n\
+  --ref NAME               Choose an image by ref name annotation or RepoTag when the input holds several\n\
+  --max-image-bytes BYTES  Maximum total size of the stored layers (default: 4GiB)\n\
+  --max-rootfs-bytes BYTES, --max-rootfs-files COUNT  Limits on the unpacked rootfs (defaults: 4GiB, 200000)\n\
+  --json                   Print the import summary as JSON on stdout\n\
+  --sandbox                Parse and unpack inside a Wisp sandbox (needs a delegated cgroup, like a run)\n\
+  --cgroup-parent, --state-dir, --memory, --disk, --timeout-ms  Sandbox settings for --sandbox\n\
+                           (defaults: --disk = --max-rootfs-bytes + 64MiB, --memory = --disk + 512MiB, 600000 ms)\n\
 Each run uses a disposable overlay over a trusted base rootfs.\n\
 Requires Linux, rootless overlayfs, and delegated cpu/memory/pids\n\
 controllers. No limits are silently disabled. Networking defaults to deny;\n\
@@ -172,6 +184,10 @@ pub struct Config {
     pub rootfs_limits: ExportLimits,
     pub network: NetworkPolicy,
     pub eval: Option<EvalConfig>,
+    /// Internal (`wisp import --sandbox`): run Wisp's importer as the workload.
+    pub internal_unpack: bool,
+    /// Internal: `--export-rootfs` collects only this sandbox directory.
+    pub export_subtree: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -198,6 +214,7 @@ pub enum Action {
         config: Box<Config>,
     },
     Exec(ExecConfig),
+    Import(Box<crate::oci::ImportConfig>),
     Stop {
         id: String,
         state_dir: Option<PathBuf>,
@@ -476,6 +493,94 @@ fn parse_stop_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, S
     })
 }
 
+fn parse_import_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
+    let mut image = None;
+    let mut out = None;
+    let mut reference = None;
+    let mut limits = ExportLimits::rootfs_default();
+    let mut max_image_bytes = crate::oci::default_max_image_bytes();
+    let mut json = false;
+    let mut report = None;
+    let mut sandbox = false;
+    let mut options = crate::oci::SandboxOptions {
+        timeout_ms: crate::oci::sandbox_default_timeout_ms(),
+        ..Default::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or("option names must be UTF-8")?;
+        if !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        if flag == "--json" || flag == "--sandbox" {
+            json |= flag == "--json";
+            sandbox |= flag == "--sandbox";
+            continue;
+        }
+        if !matches!(
+            flag,
+            "--image"
+                | "--out"
+                | "--ref"
+                | "--max-image-bytes"
+                | "--max-rootfs-bytes"
+                | "--max-rootfs-files"
+                | "--report"
+                | "--cgroup-parent"
+                | "--state-dir"
+                | "--memory"
+                | "--disk"
+                | "--timeout-ms"
+        ) {
+            return Err(format!("unknown option {flag} for wisp import"));
+        }
+        let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
+        if value.is_empty() || value == "--" {
+            return Err(format!("missing value for {flag}"));
+        }
+        if value.as_bytes().contains(&0) {
+            return Err(format!("{flag} contains a NUL byte"));
+        }
+        match flag {
+            "--image" => image = Some(PathBuf::from(value)),
+            "--out" => out = Some(PathBuf::from(value)),
+            "--report" => report = Some(PathBuf::from(value)),
+            "--ref" => reference = Some(value.into_string().map_err(|_| "--ref must be valid UTF-8")?),
+            "--max-image-bytes" => max_image_bytes = bytes(&value, flag, false)?,
+            "--max-rootfs-bytes" => limits.max_bytes = bytes(&value, flag, false)?,
+            "--max-rootfs-files" => limits.max_files = number(&value, flag, false)?,
+            "--cgroup-parent" => options.cgroup_parent = Some(PathBuf::from(value)),
+            "--state-dir" => options.state_dir = Some(PathBuf::from(value)),
+            "--memory" => options.memory = Some(bytes(&value, flag, false)?),
+            "--disk" => options.disk = Some(bytes(&value, flag, false)?),
+            "--timeout-ms" => {
+                let ms = number(&value, flag, false)?;
+                if ms > 86_400_000 {
+                    return Err("--timeout-ms must be at most 86400000 (one day)".into());
+                }
+                options.timeout_ms = ms;
+            }
+            _ => unreachable!(),
+        }
+    }
+    let sandbox_only = ["--cgroup-parent", "--state-dir", "--memory", "--disk", "--timeout-ms"];
+    if !sandbox {
+        if let Some(flag) = sandbox_only.iter().find(|f| seen.contains(**f)) {
+            return Err(format!("{flag} for wisp import requires --sandbox"));
+        }
+    }
+    Ok(Action::Import(Box::new(crate::oci::ImportConfig {
+        image: image.ok_or("wisp import requires --image <path>")?,
+        out: out.ok_or("wisp import requires --out <directory>")?,
+        reference,
+        limits,
+        max_image_bytes,
+        json,
+        report,
+        sandbox: sandbox.then_some(options),
+    })))
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|arg| arg == "--help" || arg == "-h") {
@@ -504,6 +609,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             args.next();
             return parse_stop_args(args);
         }
+        Some("import") => {
+            args.next();
+            return parse_import_args(args);
+        }
         _ => ParseMode::OneShot,
     };
 
@@ -527,6 +636,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut stats_json = false;
     let mut report = None;
     let mut workdir = PathBuf::from("/");
+    let mut saw_workdir = false;
+    let mut internal_unpack = false;
+    let mut export_subtree: Option<PathBuf> = None;
+    let mut image_config: Option<PathBuf> = None;
     let mut env_vars: Vec<EnvVar> = Vec::new();
     let mut saw_double_dash = false;
     let mut command = Vec::new();
@@ -580,6 +693,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             "--stats" => stats = true,
             "--stats-json" => stats_json = true,
             "--net-allow-private" => net_allow_private = true,
+            // Undocumented: used only by `wisp import --sandbox`.
+            "--internal-unpack" => internal_unpack = true,
             "--id"
             | "--rootfs"
             | "--cgroup-parent"
@@ -596,6 +711,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             | "--readonly"
             | "--allow-cmd"
             | "--workdir"
+            | "--image-config"
+            | "--internal-export-subtree"
             | "--env"
             | "--report"
             | "--input"
@@ -687,6 +804,16 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                             );
                         }
                         workdir = path;
+                        saw_workdir = true;
+                    }
+                    "--internal-export-subtree" => {
+                        export_subtree = Some(normalize_sandbox_path(&PathBuf::from(value), flag)?);
+                    }
+                    "--image-config" => {
+                        if value.as_bytes().contains(&0) {
+                            return Err("--image-config path contains a NUL byte".into());
+                        }
+                        image_config = Some(PathBuf::from(value));
                     }
                     "--env" => env_vars.push(split_env(&value)?),
                     "--report" => {
@@ -892,6 +1019,15 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         return Err("wisp session/start does not accept --check or an inline command after --".into());
     }
 
+    if (internal_unpack || export_subtree.is_some()) && mode != ParseMode::OneShot {
+        return Err("internal import options are only valid for one-shot runs".into());
+    }
+    if export_subtree.is_some() && export_rootfs.is_none() {
+        return Err("--internal-export-subtree requires --export-rootfs".into());
+    }
+    if internal_unpack && check {
+        return Err("--internal-unpack cannot be combined with --check".into());
+    }
     if export_rootfs.is_none() && saw_rootfs_limits {
         return Err("--max-rootfs-bytes and --max-rootfs-files require --export-rootfs".into());
     }
@@ -929,6 +1065,32 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         }
         NetworkPolicy::Deny
     };
+
+    if let Some(path) = &image_config {
+        // Image defaults fill in only what the caller did not give.
+        let defaults = crate::oci::load_image_defaults(path)?;
+        let mut merged: Vec<EnvVar> = defaults
+            .env
+            .into_iter()
+            .filter(|image_var| !env_vars.iter().any(|v| v.key == image_var.key))
+            .collect();
+        merged.append(&mut env_vars);
+        env_vars = merged;
+        if !saw_workdir {
+            if let Some(dir) = defaults.working_dir {
+                workdir = dir;
+            }
+        }
+        if mode == ParseMode::OneShot && !check && command.is_empty() && !saw_double_dash {
+            if defaults.command.is_empty() {
+                return Err(format!(
+                    "missing command after --, and {} has no Entrypoint or Cmd",
+                    path.display()
+                ));
+            }
+            command = defaults.command;
+        }
+    }
 
     let eval = if let Some(cmd) = eval_cmd {
         let e_mode = eval_mode.unwrap_or(EvalMode::End);
@@ -1005,6 +1167,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         rootfs_limits,
         network,
         eval,
+        internal_unpack,
+        export_subtree,
     });
 
     match mode {

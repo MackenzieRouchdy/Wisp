@@ -5,8 +5,10 @@ mod child;
 mod eval;
 mod fsops;
 mod hardening;
+mod json;
 mod linux;
 mod network;
+mod oci;
 mod proxy;
 mod report;
 mod rootfs_export;
@@ -182,6 +184,7 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                 readonly: &config.readonly,
                 allow_exec: &config.allow_cmd,
                 check: config.check,
+                inprocess: config.internal_unpack,
                 command: &config.command,
             };
             let child::SpawnResult {
@@ -334,9 +337,17 @@ fn run(config: Config) -> Result<ExitStatus, String> {
                     if export_result.is_ok() && interrupted_signal.is_none() && status.success() =>
                 {
                     match upper_fd.as_ref() {
+                        // Collect one sandbox directory only: no base, no inputs.
+                        Some(fd) if config.export_subtree.is_some() => {
+                            let sub = config.export_subtree.as_deref().unwrap_or(std::path::Path::new("/"));
+                            rootfs_export::open_subtree(fd.as_fd(), sub).and_then(|sub_fd| {
+                                rootfs_export::build(dest, None, None, Some(sub_fd.as_fd()), &config.rootfs_limits)
+                            })
+                            .map(|stats| rootfs_export_stats = Some(stats))
+                        }
                         Some(fd) => rootfs_export::build(
                             dest,
-                            &rootfs,
+                            Some(&rootfs),
                             inputs_dir.as_deref(),
                             Some(fd.as_fd()),
                             &config.rootfs_limits,
@@ -479,6 +490,7 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Ok(Action::Import(config)) => return ExitCode::from(oci::main(*config)),
         Ok(Action::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
