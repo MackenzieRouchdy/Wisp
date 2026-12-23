@@ -5,7 +5,7 @@ Python. The SDK drives the `wisp` binary and reads the JSON described in
 [PROTOCOL.md](../PROTOCOL.md). All isolation is enforced by the binary; the SDK
 adds none and takes none away.
 
-- Python 3.9 or newer, standard library only.
+- Python 3.11 or newer, standard library only.
 - Runs sandboxes only on Linux, with Wisp 0.2.0 or newer. The package imports
   anywhere, so type checking and tests work on other systems.
 - Package name `wisp-sandbox`, import name `wisp_sandbox` (the name `wisp` is
