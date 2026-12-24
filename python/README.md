@@ -57,7 +57,8 @@ w.run(["python3", "-V"], rootfs=image)    # also applies the image's env, workdi
 ```
 
 `run`, `session` and `start` take a `SandboxConfig`, or its fields as keyword
-arguments: `limits` (`Limits`), `network` (`Network`, default deny), `env`,
+arguments: `limits` (`Limits`), `network` (`Network`, default deny; `Network(loopback=True)` lets programs
+in the sandbox talk to each other over localhost), `env`,
 `workdir`, `writable`, `readonly`, `allow_cmd`, `inputs`, `exports`,
 `export_rootfs`, `eval` (`Eval`), `cgroup_parent` and `state_dir`.
 

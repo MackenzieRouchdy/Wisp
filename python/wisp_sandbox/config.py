@@ -115,15 +115,22 @@ class Network:
     allow_private: bool = False
     max_bytes: Optional[Size] = None
     max_conns: Optional[int] = None
+    #: Whether programs in the sandbox may reach each other over localhost, in any mode.
+    #: ``None`` keeps Wisp's default: off for ``"deny"``, on for ``"proxy"``. Setting it needs a
+    #: ``wisp`` with the ``loopback`` feature.
+    loopback: Optional[bool] = None
 
     def flags(self) -> List[str]:
         if self.mode not in ("deny", "proxy"):
             raise ValueError("network mode must be 'deny' or 'proxy'")
+        if self.loopback not in (None, True, False):
+            raise ValueError("loopback must be True, False or None")
+        loopback = [] if self.loopback is None else ["--loopback", "on" if self.loopback else "off"]
         if self.mode == "deny":
             if self.allow or self.allow_private or self.max_bytes is not None or self.max_conns is not None:
                 raise ValueError("network allow settings need mode='proxy'")
-            return []
-        out = ["--net", "proxy"]
+            return loopback
+        out = ["--net", "proxy", *loopback]
         for host in self.allow:
             out += ["--net-allow", _text(host, "network allow entry")]
         if self.allow_private:

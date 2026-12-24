@@ -15,9 +15,10 @@ wisp --rootfs /path/to/alpine \
   --net deny --check
 ```
 
-The child has only its own loopback interface, deliberately left down. There is
+The child has only its own loopback interface, left down unless
+[`--loopback on`](#loopback---loopback-onoff) is given. There is
 no bridge, connected external interface, address setup, or default route. IP
-networking is unavailable even between processes inside that sandbox. UNIX
+networking is then unavailable even between processes inside that sandbox. UNIX
 socket pairs and other local IPC remain available. Local hostname resolution
 using `/etc/hosts` can still work; it does not establish network connectivity.
 
@@ -70,16 +71,41 @@ wisp --rootfs /path/to/alpine \
   are end-to-end encrypted without MITM inspection, so filtering is by host and
   port rather than URL path.
 
+## Loopback (`--loopback on|off`)
+
+Loopback lets programs inside one sandbox talk to each other over `localhost`,
+for example a test suite and the server it starts. It is a separate setting from
+`--net`, and every combination works:
+
+| | `--loopback off` | `--loopback on` |
+| --- | --- | --- |
+| `--net deny` | No IP networking at all (**default**) | `localhost` only |
+| `--net proxy` | Only the allowlisted targets | `localhost` and the allowlisted targets (**default**) |
+
+Each sandbox has its own loopback interface in its own network namespace, so
+`--loopback on` reaches neither the host's `localhost` nor another sandbox. The
+name `localhost` needs an entry in the rootfs's `/etc/hosts`; many images lack
+one because their usual runtime adds it. A fresh evaluator sandbox gets the same
+`--loopback` setting when one was given.
+
+With `--net proxy --loopback off` the interface must still be up, because the
+proxy is reached through it. Landlock then allows TCP connections to the proxy's
+port only and refuses every TCP `bind`, and seccomp refuses IP sockets other than
+TCP (such as UDP and MPTCP). This limits how programs in the sandbox talk to each
+other over IP; it is not a boundary between them, since they still share files,
+pipes and UNIX sockets.
+
 ## Checks before execution
 
 The namespace helper passes `CLONE_NEWNET` to `unshare(2)` and keeps the
 parent's network namespace identifier for PID 1. Before mount setup, PID 1
 verifies that its namespace differs from the parent's, only `lo` exists, `lo` is
-down, and `/proc/self/net/route` is empty. In `--net proxy` mode, PID 1 brings
-up `lo`, hands off the listener FD, and drops its copy before hardening. After
+down, and `/proc/self/net/route` is empty. With `--loopback on` or
+`--net proxy`, PID 1 then brings up `lo`; for the proxy it also hands off the
+listener FD and drops its copy before hardening. After
 hardening and before executing the workload, PID 1 verifies again that its
-namespace differs from the parent's, only `lo` exists (down for `deny`, up for
-`proxy`), and the IPv4 route table remains empty. `--check` exercises the same
+namespace differs from the parent's, only `lo` exists (up for
+`--loopback on` or `--net proxy`, else down), and the IPv4 route table remains empty. `--check` exercises the same
 path.
 
 Namespace creation, inspection, or policy verification failure aborts startup.

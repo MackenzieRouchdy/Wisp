@@ -346,7 +346,80 @@ static int run_proxy_limits_mode(int echo_port) {
     return 0;
 }
 
+static int loopback_listener(int family, int type, struct sockaddr_storage *address, socklen_t *length) {
+    int fd = socket(family, type, 0);
+    if (fd < 0) return -1;
+    memset(address, 0, sizeof(*address));
+    address->ss_family = family;
+    if (family == AF_INET) {
+        *length = sizeof(struct sockaddr_in);
+        ((struct sockaddr_in *)address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else {
+        *length = sizeof(struct sockaddr_in6);
+        ((struct sockaddr_in6 *)address)->sin6_addr = in6addr_loopback;
+    }
+    if (bind(fd, (void *)address, *length) != 0 || getsockname(fd, (void *)address, length) != 0) return -1;
+    if (type == SOCK_STREAM && listen(fd, 1) != 0) return -1;
+    return fd;
+}
+
+// --loopback on: programs in the sandbox reach each other, and nothing else.
+static int run_loopback_mode(int host_port, const char *abstract_name) {
+    REQUIRE(check_common_isolation(abstract_name) == 0);
+    REQUIRE(tcp4_refused("127.0.0.1", host_port) == 0);
+    const int families[] = { AF_INET, AF_INET6 }, types[] = { SOCK_STREAM, SOCK_DGRAM };
+    for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) {
+        if (families[f] == AF_INET6 && access("/proc/net/if_inet6", F_OK) != 0) continue;
+        struct sockaddr_storage address;
+        socklen_t length;
+        char value = 0;
+        int server = loopback_listener(families[f], types[t], &address, &length);
+        REQUIRE(server >= 0);
+        int client = socket(families[f], types[t], 0);
+        REQUIRE(client >= 0);
+        REQUIRE(connect(client, (void *)&address, length) == 0);
+        REQUIRE(write(client, "x", 1) == 1);
+        int peer = types[t] == SOCK_STREAM ? accept(server, NULL, NULL) : server;
+        REQUIRE(peer >= 0 && read(peer, &value, 1) == 1 && value == 'x');
+        close(client); close(server);
+        if (peer != server) close(peer);
+    }
+    puts("loopback_verified=1");
+    return 0;
+}
+
+// --net proxy --loopback off: the proxy's port is the only one reachable.
+static int run_proxy_only_mode(int http_port, int host_port) {
+    int proxy_port = parse_proxy_port_env();
+    REQUIRE(proxy_port > 0);
+    char req[256], resp[1024];
+    snprintf(req, sizeof(req), "GET http://127.0.0.1:%d/ HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", http_port, http_port);
+    REQUIRE(run_http_expect_prefix(proxy_port, req, "HTTP/1.1 200 OK", resp, sizeof(resp)) == 0);
+    REQUIRE(connect_loopback(host_port) == -1 && errno == EACCES);
+    const int families[] = { AF_INET, AF_INET6 };
+    for (int f = 0; f < 2; f++) {
+        struct sockaddr_storage address;
+        socklen_t length;
+        REQUIRE(loopback_listener(families[f], SOCK_STREAM, &address, &length) == -1 && errno == EACCES);
+        errno = 0;
+        REQUIRE(socket(families[f], SOCK_DGRAM | SOCK_CLOEXEC, 0) == -1 && errno == EPERM);
+        errno = 0;
+        REQUIRE(socket(families[f], SOCK_STREAM, 262 /* IPPROTO_MPTCP */) == -1 && errno == EPERM);
+    }
+    int pair[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    close(pair[0]); close(pair[1]);
+    puts("proxy_only_verified=1");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "loopback") == 0) {
+        return run_loopback_mode(atoi(argv[2]), argv[3]);
+    }
+    if (argc == 4 && strcmp(argv[1], "proxy-only") == 0) {
+        return run_proxy_only_mode(atoi(argv[2]), atoi(argv[3]));
+    }
     if (argc == 6 && strcmp(argv[1], "proxy") == 0) {
         return run_proxy_mode(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), argv[5]);
     }

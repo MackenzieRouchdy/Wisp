@@ -81,6 +81,7 @@ cargo test --bin wisp
 | --- | --- |
 | Runtime preflight | Limits read back exactly; namespace/mount/hardening setup succeeds |
 | Networking (deny) | Own netns; real host TCP and abstract UNIX listeners inaccessible; IPv4/IPv6, DNS, LAN/metadata and alternate socket transports denied |
+| Loopback | `--loopback on` carries TCP and UDP over IPv4/IPv6 inside one sandbox, while host listeners, external addresses and a server in another sandbox stay unreachable; a fresh evaluator gets the same setting. `--net proxy --loopback off` reaches the proxy port only: other ports, listeners, UDP and MPTCP are refused |
 | Networking (proxy) | `--net proxy` requires `--net-allow`; HTTP, HTTPS `CONNECT`, and SOCKS5 (domain & IPv4) forward allowlisted targets and deny others; loopback/localhost/metadata stay blocked by default even when listed; direct bypasses and host abstract sockets remain blocked; `--max-net-bytes`, `--max-net-conns`, and JSON network counters are enforced |
 | Host file/proc access | A real host sentinel remains hidden through absolute paths, symlinks, `..`, `/proc/self/root`, `/proc/1/root`; host process environment is absent |
 | Privileges and kernel surface | All capability sets empty after exec, including a setuid-marked exec; attempts to regain privileges or clear parent-death protection fail; selected syscalls denied; normal fork/exec/threads still work |

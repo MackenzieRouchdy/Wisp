@@ -35,6 +35,7 @@ pub const FEATURES: &[&str] = &[
     "import",
     "import-sandbox",
     "input",
+    "loopback",
     "net-proxy",
     "session",
     "setup",

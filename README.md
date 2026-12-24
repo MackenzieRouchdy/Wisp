@@ -34,6 +34,8 @@ x86-64 and ARM64 numbers remain future work.
   supporting HTTP, HTTPS (`CONNECT`), and SOCKS5 over an isolated loopback
   listener handed off via `SCM_RIGHTS`, with host-side DNS, SSRF/private-IP
   blocking, and `--max-net-bytes` / `--max-net-conns` caps.
+- `--loopback on|off`: whether programs inside one sandbox can talk to each other
+  over localhost, independent of `--net`.
 - Cleanup on normal exit, timeout, INT/TERM/HUP, tested descendant containment
   after supervisor death, and `wisp --recover` using `flock`-locked run records
   to reclaim cgroups and backing storage left behind after `SIGKILL` or crashes.
@@ -392,7 +394,7 @@ no custom seccomp or Landlock. An `isolate` adapter is also implemented in
 
 ## Status and limits
 
-The current suite passes **71 unit tests and 31 grouped real-kernel cases** on
+The current suite passes **89 unit tests and 31 grouped real-kernel cases** on
 ARM64 and x86-64 Linux VMs. It covers resource exhaustion (PIDs, memory, CPU, scratch disk
 bytes and inodes), selected forbidden syscalls, path restrictions, `--readonly`
 bind mounts, `--allow-cmd` Landlock `EXECUTE` enforcement, host file/proc

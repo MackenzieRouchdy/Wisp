@@ -51,7 +51,7 @@ wisp --version --json
   "arch": "x86_64",
   "schemas": {"report": 1, "command": 1, "session_input": 1, "import": 1, "image_config": 1, "version": 1, "doctor": 1},
   "features": ["detached-session", "doctor", "eval", "export", "export-rootfs", "image-config", "import",
-               "import-sandbox", "input", "net-proxy", "session", "setup"]
+               "import-sandbox", "input", "loopback", "net-proxy", "session", "setup"]
 }
 ```
 

@@ -9,10 +9,16 @@ const HANDLED: u64 = (1 << 16) - 1; // All filesystem rights through ABI 5.
 const WRITE_DIR: u64 = HANDLED & !((1 << 6) | (1 << 11) | (1 << 15));
 const WRITE_DIR_NO_EXEC: u64 = WRITE_DIR & !EXEC_ONLY;
 const WRITE_DEVICE: u64 = (1 << 1) | (1 << 2) | (1 << 14);
+const BIND_TCP: u64 = 1 << 0;
+const CONNECT_TCP: u64 = 1 << 1;
 const SECUREBITS: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128;
 
 #[repr(C, packed)]
 struct PathRule { access: u64, parent_fd: i32 }
+#[repr(C)]
+struct RulesetAttr { fs: u64, net: u64 }
+#[repr(C)]
+struct PortRule { access: u64, port: u64 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Filter { code: u16, jt: u8, jf: u8, k: u32 }
@@ -20,7 +26,7 @@ struct Filter { code: u16, jt: u8, jf: u8, k: u32 }
 struct Program { len: u16, filter: *const Filter }
 fn instruction(code: u16, jt: u8, jf: u8, k: u32) -> Filter { Filter { code, jt, jf, k } }
 
-fn seccomp_program() -> Vec<Filter> {
+fn seccomp_program(proxy_only: bool) -> Vec<Filter> {
     let mut p = vec![
         instruction(0x20, 0, 0, 4), // load seccomp_data.arch
         instruction(0x15, 1, 0, sys::AUDIT_ARCH),
@@ -34,6 +40,24 @@ fn seccomp_program() -> Vec<Filter> {
     for number in sys::DENIED_SYSCALLS.iter().chain(sys::COMMON_DENIED) {
         p.push(instruction(0x15, 0, 1, *number));
         p.push(instruction(0x06, 0, 0, 0x00050000 | 1)); // EPERM
+    }
+    // Landlock's port rules cover only TCP, so when just the proxy may be
+    // reached, IP sockets of any other kind (UDP, MPTCP) are refused.
+    if proxy_only {
+        p.extend([
+            instruction(0x15, 0, 11, sys::SYS_SOCKET),
+            instruction(0x20, 0, 0, 16),
+            instruction(0x15, 1, 0, 2), // AF_INET
+            instruction(0x15, 0, 7, 10), // AF_INET6
+            instruction(0x20, 0, 0, 24),
+            instruction(0x54, 0, 0, 0xf), // type without SOCK_NONBLOCK and SOCK_CLOEXEC
+            instruction(0x15, 0, 3, 1), // SOCK_STREAM
+            instruction(0x20, 0, 0, 32),
+            instruction(0x15, 2, 0, 0), // default protocol
+            instruction(0x15, 1, 0, 6), // IPPROTO_TCP
+            instruction(0x06, 0, 0, 0x00050000 | 1),
+            instruction(0x20, 0, 0, 0), // reload the syscall number
+        ]);
     }
     // Limit socket families so transports such as VSOCK cannot bypass the
     // disconnected IP namespace. UNIX sockets remain available for local IPC.
@@ -60,8 +84,8 @@ fn seccomp_program() -> Vec<Filter> {
     p
 }
 
-fn apply_seccomp() -> Result<(), String> {
-    let filter = seccomp_program();
+fn apply_seccomp(proxy_only: bool) -> Result<(), String> {
+    let filter = seccomp_program(proxy_only);
     let program = Program { len: filter.len() as u16, filter: filter.as_ptr() };
     sys::checked(unsafe { sys::syscall(sys::SYS_SECCOMP, 1_u32, 0_u32, &program) },
         "install required seccomp filter")?;
@@ -93,13 +117,13 @@ pub fn landlock_abi() -> Result<i64, String> {
     }, "query required Landlock support")
 }
 
-fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String> {
+fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf], proxy_only: Option<u16>) -> Result<(), String> {
     let abi = landlock_abi()?;
     if abi < MIN_LANDLOCK_ABI { return Err(format!("Landlock ABI 5 or newer required; kernel reports {abi}")); }
-    let mask = HANDLED;
+    let attr = RulesetAttr { fs: HANDLED, net: if proxy_only.is_some() { BIND_TCP | CONNECT_TCP } else { 0 } };
     let fd = sys::checked(unsafe {
-        sys::syscall(sys::SYS_LANDLOCK_CREATE, &mask, size_of::<u64>(), 0_u32)
-    }, "create Landlock filesystem ruleset")?;
+        sys::syscall(sys::SYS_LANDLOCK_CREATE, &attr, size_of::<RulesetAttr>(), 0_u32)
+    }, "create Landlock ruleset")?;
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let restrict_exec = !allow_exec.is_empty();
     landlock_rule(&ruleset, Path::new("/"), if restrict_exec { READ_NO_EXEC } else { READ })?;
@@ -143,8 +167,13 @@ fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), St
     for device in ["null", "zero", "random", "urandom"] {
         landlock_rule(&ruleset, &Path::new("/dev").join(device), WRITE_DEVICE)?;
     }
+    if let Some(port) = proxy_only {
+        let rule = PortRule { access: CONNECT_TCP, port: port.into() };
+        sys::checked(unsafe { sys::syscall(sys::SYS_LANDLOCK_ADD, ruleset.as_raw_fd(), 2_u32, &rule, 0_u32) },
+            "add Landlock rule for the proxy port")?;
+    }
     sys::checked(unsafe { sys::syscall(sys::SYS_LANDLOCK_RESTRICT, ruleset.as_raw_fd(), 0_u32) },
-        "enforce Landlock filesystem policy")?;
+        "enforce Landlock policy")?;
     Ok(())
 }
 
@@ -184,6 +213,7 @@ pub fn apply(
     writable: &[PathBuf],
     allow_exec: &[PathBuf],
     keep_control_fd: Option<i32>,
+    proxy_only: Option<u16>,
 ) -> Result<(), String> {
     // Nothing except stdin/stdout/stderr may retain a handle into the host.
     for fd in 0..3 {
@@ -210,8 +240,8 @@ pub fn apply(
     }
     drop_capabilities(last)?;
     verify_capabilities(last)?;
-    apply_landlock(writable, allow_exec)?;
-    apply_seccomp()?;
+    apply_landlock(writable, allow_exec, proxy_only)?;
+    apply_seccomp(proxy_only.is_some())?;
     let mut parent_death_signal = 0_i32;
     sys::checked(unsafe {
         sys::prctl(2, &mut parent_death_signal, 0_u64, 0_u64, 0_u64)
@@ -231,13 +261,19 @@ pub fn apply(
 mod tests {
     use super::*;
     fn evaluate(arch: u32, nr: u32, argument0: u32) -> u32 {
-        let p = seccomp_program();
+        // Both variants must agree on everything but IP sockets.
+        let result = run(&seccomp_program(false), arch, nr, [argument0, 1, 0]);
+        assert_eq!(run(&seccomp_program(true), arch, nr, [argument0, 1, 0]), result);
+        result
+    }
+    fn run(p: &[Filter], arch: u32, nr: u32, args: [u32; 3]) -> u32 {
         let mut a = 0;
         let mut pc = 0;
         loop {
             let i = p[pc];
             match i.code {
-                0x20 => a = match i.k { 0 => nr, 4 => arch, 16 => argument0, _ => panic!("offset") },
+                0x20 => a = match i.k { 0 => nr, 4 => arch, 16 => args[0], 24 => args[1], 32 => args[2], _ => panic!("offset") },
+                0x54 => a &= i.k,
                 0x15 | 0x35 | 0x45 => {
                     let yes = match i.code { 0x15 => a == i.k, 0x35 => a >= i.k, _ => a & i.k != 0 };
                     pc += if yes { i.jt } else { i.jf } as usize;
@@ -268,6 +304,8 @@ mod tests {
     #[test]
     fn kernel_struct_layouts_match_the_linux_uapi() {
         assert_eq!(size_of::<PathRule>(), 12);
+        assert_eq!(size_of::<RulesetAttr>(), 16);
+        assert_eq!(size_of::<PortRule>(), 16);
         assert_eq!(size_of::<Filter>(), 8);
         assert_eq!(size_of::<Program>(), 16);
         assert_eq!(size_of::<sys::CapHeader>(), 8);
@@ -284,6 +322,26 @@ mod tests {
                 assert_eq!(evaluate(sys::AUDIT_ARCH, syscall, family), 0x00050001);
             }
         }
+    }
+    #[test]
+    fn proxy_only_filter_leaves_tcp_as_the_only_ip_transport() {
+        let socket = |args| run(&seccomp_program(true), sys::AUDIT_ARCH, sys::SYS_SOCKET, args);
+        let flags = (sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC) as u32;
+        for family in [2, 10] {
+            for args in [[family, 1, 0], [family, 1 | flags, 6]] {
+                assert_eq!(socket(args), 0x7fff0000, "{args:?}");
+            }
+            for args in [[family, 2, 0], [family, 2 | flags, 17], [family, 1, 262], [family, 3, 1], [family, 5, 0]] {
+                assert_eq!(socket(args), 0x00050001, "{args:?}");
+                if args[0] == 2 {
+                    assert_eq!(run(&seccomp_program(false), sys::AUDIT_ARCH, sys::SYS_SOCKET, args), 0x7fff0000);
+                }
+            }
+        }
+        for kind in [1, 2, 5] {
+            assert_eq!(socket([1, kind, 0]), 0x7fff0000); // AF_UNIX
+        }
+        assert_eq!(socket([16, 3, 0]), 0x00050001);
     }
     #[test]
     fn filter_locks_parent_death_signal_but_allows_other_prctl_operations() {

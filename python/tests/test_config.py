@@ -46,6 +46,16 @@ class Flags(unittest.TestCase):
             self.assertIn("\0".join(expected), joined, expected)
         self.assertIn("--net-allow-private", flags)
 
+    def test_loopback_is_independent_of_the_network_mode(self):
+        deny = ["--rootfs", "/r"]
+        proxy = [*deny, "--net", "proxy"]
+        allow = ["--net-allow", "example.com"]
+        for loopback, flag in ((None, []), (True, ["--loopback", "on"]), (False, ["--loopback", "off"])):
+            self.assertEqual(SandboxConfig(rootfs="/r", network=Network(loopback=loopback)).flags(session=True),
+                             deny + flag)
+            network = Network(mode="proxy", allow=["example.com"], loopback=loopback)
+            self.assertEqual(SandboxConfig(rootfs="/r", network=network).flags(session=True), proxy + flag + allow)
+
     def test_relative_host_paths_become_absolute(self):
         flags = SandboxConfig(rootfs="alpine", inputs={"task": "/workspace"}).flags(session=False)
         self.assertEqual(flags[1], os.path.abspath("alpine"))
@@ -73,6 +83,7 @@ class Validation(unittest.TestCase):
         self.bad(limits=Limits(idle_timeout_ms=1000))  # sessions only
         self.bad(network=Network(allow=["example.com"]))  # needs mode="proxy"
         self.bad(network=Network(mode="host"))
+        self.bad(network=Network(loopback="on"))
         self.bad(eval=Eval(cmd="grader"))
         with self.assertRaises(ValueError):
             SandboxConfig().flags(session=False)  # no rootfs

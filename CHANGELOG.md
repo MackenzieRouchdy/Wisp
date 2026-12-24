@@ -13,6 +13,10 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
 ### Added
 
+- `--loopback on|off`: whether programs inside a sandbox can reach each other
+  over localhost, independent of `--net`. The defaults are unchanged: off with
+  `--net deny`, on with `--net proxy`. `wisp --version --json` lists the
+  `loopback` feature, and the Python SDK has `Network(loopback=...)`.
 - A workflow that publishes the Python SDK to PyPI as `wisp-sandbox` from a
   `python-vX.Y.Z` tag. The SDK has its own version number. Its packages now
   include the license texts.
