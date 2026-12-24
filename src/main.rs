@@ -2,6 +2,8 @@ mod artifacts;
 mod cgroup;
 mod cli;
 mod child;
+mod delegation;
+mod doctor;
 mod eval;
 mod fsops;
 mod hardening;
@@ -14,6 +16,7 @@ mod proxy;
 mod report;
 mod rootfs_export;
 mod session;
+mod setup;
 mod signals;
 mod state;
 
@@ -448,6 +451,17 @@ fn run(config: Config) -> Result<ExitStatus, String> {
     run_result
 }
 
+/// Exit 0 when the host is ready, 1 when it needs a change, 125 on failure.
+fn host_command(name: &str, result: Result<bool, String>) -> ExitCode {
+    match result {
+        Ok(ready) => ExitCode::from(u8::from(!ready)),
+        Err(err) => {
+            eprintln!("wisp: {name}: {err}");
+            ExitCode::from(125)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let config = match parse_args(env::args_os().skip(1)) {
         Ok(Action::Run(config)) => *config,
@@ -491,6 +505,10 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Ok(Action::Doctor { cgroup_parent, json }) => {
+            return host_command("doctor", doctor::main(cgroup_parent.as_deref(), json));
+        }
+        Ok(Action::Setup { dry_run }) => return host_command("setup", setup::main(dry_run)),
         Ok(Action::Import(config)) => return ExitCode::from(oci::main(*config)),
         Ok(Action::Help) => {
             println!("{USAGE}");

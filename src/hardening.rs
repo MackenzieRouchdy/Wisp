@@ -85,11 +85,17 @@ fn landlock_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> Result<(), Stri
     Ok(())
 }
 
-fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String> {
-    let abi = sys::checked(unsafe {
+pub const MIN_LANDLOCK_ABI: i64 = 5;
+
+pub fn landlock_abi() -> Result<i64, String> {
+    sys::checked(unsafe {
         sys::syscall(sys::SYS_LANDLOCK_CREATE, std::ptr::null::<u8>(), 0_usize, 1_u32)
-    }, "query required Landlock support")?;
-    if abi < 5 { return Err(format!("Landlock ABI 5 or newer required; kernel reports {abi}")); }
+    }, "query required Landlock support")
+}
+
+fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf]) -> Result<(), String> {
+    let abi = landlock_abi()?;
+    if abi < MIN_LANDLOCK_ABI { return Err(format!("Landlock ABI 5 or newer required; kernel reports {abi}")); }
     let mask = HANDLED;
     let fd = sys::checked(unsafe {
         sys::syscall(sys::SYS_LANDLOCK_CREATE, &mask, size_of::<u64>(), 0_u32)

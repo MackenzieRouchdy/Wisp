@@ -15,7 +15,7 @@ object on **one line**, ending in a newline.
 
 - Every JSON object Wisp writes for programs carries `"schema"`, the version
   of its format, and `"kind"`, which object it is: `run`, `session`,
-  `command`, `import` or `version`. `wisp-image.json` is a file rather than a
+  `command`, `import`, `doctor` or `version`. `wisp-image.json` is a file rather than a
   message, so it has `schema` but no `kind`.
 - **Within one schema version Wisp only adds things:** new fields, new
   `features`, new optional request fields. Clients must ignore fields they do
@@ -49,9 +49,9 @@ wisp --version --json
   "kind": "version",
   "version": "0.1.0",
   "arch": "x86_64",
-  "schemas": {"report": 1, "command": 1, "session_input": 1, "import": 1, "image_config": 1, "version": 1},
-  "features": ["detached-session", "eval", "export", "export-rootfs", "image-config", "import",
-               "import-sandbox", "input", "net-proxy", "session"]
+  "schemas": {"report": 1, "command": 1, "session_input": 1, "import": 1, "image_config": 1, "version": 1, "doctor": 1},
+  "features": ["detached-session", "doctor", "eval", "export", "export-rootfs", "image-config", "import",
+               "import-sandbox", "input", "net-proxy", "session", "setup"]
 }
 ```
 
@@ -61,6 +61,19 @@ schema for a format it needs is newer than the one it was written for.
 `features` names optional features; names are only ever added. `arch` is
 `x86_64` or `aarch64`. Wisp 0.1.0 has `--version` but not `--json`; there the
 command fails with exit code 2.
+
+## Checking the host
+
+`wisp doctor --json` prints one object. Its exit code is 0 when `ok` is true, 1
+when it is false, and 125 when the checks could not be run.
+
+| Field | Meaning |
+| --- | --- |
+| `ok` | Whether every check has status `ok`. |
+| `checks` | In order: `name`, `status` (`ok`, `fail`, or `skip` when an earlier failure makes it pointless), `detail`, and `fix` (`null` unless it failed). |
+
+`detail` and `fix` are for people and may change; new check names may be added.
+See [`doctor.json`](protocol/examples/doctor.json).
 
 ## Exit codes
 

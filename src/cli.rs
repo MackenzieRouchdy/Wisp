@@ -14,9 +14,11 @@ pub const USAGE: &str = "Usage: wisp --rootfs <directory> [options] -- <command>
        wisp stop <id> [--state-dir PATH] [--json]\n\
        wisp import --image <path> --out <directory> [--ref NAME] [--json] [--report PATH] [limits]\n\
        wisp --recover [--state-dir <directory>]\n\
+       wisp doctor [--cgroup-parent PATH] [--json]    Test this host and name the fix for each problem\n\
+       wisp setup [--dry-run]    Make the one-time host changes that need root (without root: only list them)\n\
 \n\
 Options (all limits are enforced; unavailable features are errors):\n\
-  --cgroup-parent PATH     Delegated cgroup v2 directory (default: current cgroup)\n\
+  --cgroup-parent PATH     Delegated cgroup v2 directory (default: current cgroup, else a systemd user scope)\n\
   --state-dir PATH         Directory for crash-recovery run state and sessions\n\
   --memory BYTES           Memory limit; supports KiB, MiB, GiB (default: 512MiB)\n\
   --swap BYTES             Additional swap allowance (default: 0)\n\
@@ -217,6 +219,13 @@ pub enum Action {
     },
     Exec(ExecConfig),
     Import(Box<crate::oci::ImportConfig>),
+    Doctor {
+        cgroup_parent: Option<PathBuf>,
+        json: bool,
+    },
+    Setup {
+        dry_run: bool,
+    },
     Stop {
         id: String,
         state_dir: Option<PathBuf>,
@@ -583,6 +592,22 @@ fn parse_import_args(mut args: impl Iterator<Item = OsString>) -> Result<Action,
     })))
 }
 
+fn parse_doctor_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
+    let mut cgroup_parent = None;
+    let mut json = false;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--json") if !json => json = true,
+            Some("--cgroup-parent") if cgroup_parent.is_none() => {
+                let value = args.next().filter(|v| !v.is_empty());
+                cgroup_parent = Some(PathBuf::from(value.ok_or("missing value for --cgroup-parent")?));
+            }
+            _ => return Err(format!("unknown or duplicate option {flag:?} for wisp doctor")),
+        }
+    }
+    Ok(Action::Doctor { cgroup_parent, json })
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|arg| arg == "--help" || arg == "-h") {
@@ -619,6 +644,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         Some("stop") => {
             args.next();
             return parse_stop_args(args);
+        }
+        Some("doctor") => {
+            args.next();
+            return parse_doctor_args(args);
+        }
+        Some("setup") => {
+            args.next();
+            let dry_run = args.next_if(|arg| arg == "--dry-run").is_some();
+            return match args.next() {
+                None => Ok(Action::Setup { dry_run }),
+                Some(_) => Err("wisp setup takes no options except --dry-run".into()),
+            };
         }
         Some("import") => {
             args.next();
@@ -1246,6 +1283,21 @@ mod tests {
         assert_eq!(c.cgroup_parent, Some("/delegated".into()));
         assert_eq!(c.state_dir, Some("/tmp/wisp-state".into()));
     }
+    #[test]
+    fn parses_doctor_and_setup() {
+        assert_eq!(parse(&["doctor"]), Ok(Action::Doctor { cgroup_parent: None, json: false }));
+        assert_eq!(
+            parse(&["doctor", "--json", "--cgroup-parent", "/sys/fs/cgroup/x"]),
+            Ok(Action::Doctor { cgroup_parent: Some("/sys/fs/cgroup/x".into()), json: true })
+        );
+        assert_eq!(parse(&["setup"]), Ok(Action::Setup { dry_run: false }));
+        assert_eq!(parse(&["setup", "--dry-run"]), Ok(Action::Setup { dry_run: true }));
+        for bad in [&["doctor", "--fix"][..], &["doctor", "--json", "--json"], &["doctor", "--cgroup-parent"],
+            &["setup", "--yes"], &["setup", "--dry-run", "x"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn parses_recover_and_rejects_mixed_recover_flags() {
         assert_eq!(

@@ -119,6 +119,28 @@ Or build from source with `cargo install --locked --git https://github.com/Macke
 Changes between releases are in [CHANGELOG.md](CHANGELOG.md). Report
 vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
+## Check your host
+
+```sh
+wisp doctor        # test everything Wisp needs, and start a real sandbox
+```
+
+Each failed check comes with its fix. Some hosts need a one-time change made as
+root, most often Ubuntu, where AppArmor stops programs from using user
+namespaces. `wisp setup` lists the changes your host needs without making them,
+and `sudo wisp setup` makes them:
+
+| If the host has | `sudo wisp setup` does |
+| --- | --- |
+| AppArmor blocking user namespaces | Writes and loads `/etc/apparmor.d/wisp`, which allows them for this `wisp` binary only |
+| No systemd user manager for you | Runs `loginctl enable-linger` for the user who called `sudo` |
+| A user manager without the cpu, memory or pids controller | Writes `/etc/systemd/system/user@.service.d/50-wisp-delegate.conf`, for all users; needs a reboot or a full logout |
+
+The AppArmor profile names the binary's path, so run setup again if you move it.
+Setup does not change kernel settings an administrator turned off, and does not
+replace files it did not write. `wisp doctor --json` is for scripts; both
+commands exit 0 when the host is ready and 1 when it is not.
+
 ## Build and check
 
 Requires Linux on ARM64 or x86-64 and Rust 1.85+ (zero external crates or host
@@ -146,13 +168,19 @@ libc/pthread development files, and suitable kernel features are required. See
 
 ## Run a command
 
-Wisp needs a writable delegated cgroup v2 subtree with CPU, memory, and PID
-controllers enabled. A normal login scope often does not provide this. Wisp
-reports that condition instead of disabling limits. See
-[Resource limits](RESOURCE_LIMITS.md#delegation-on-a-systemd-user-session) for a
-transient user-service example.
+```sh
+wisp --rootfs /path/to/alpine -- /bin/echo hello
+```
 
-Within that delegated environment:
+Limits need a cgroup v2 subtree with the CPU, memory and PID controllers
+delegated to you. When the current cgroup is not one, Wisp asks your systemd
+user manager for a temporary scope and runs there; if it cannot get one, the run
+fails instead of running without limits. Pass `--cgroup-parent` to use a cgroup
+you prepared, for example on hosts without systemd or to save the few
+milliseconds each scope costs. See
+[Resource limits](RESOURCE_LIMITS.md#where-the-cgroup-comes-from).
+
+With more options:
 
 ```sh
 wisp --rootfs /path/to/alpine \

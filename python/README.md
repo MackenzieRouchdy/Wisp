@@ -28,15 +28,17 @@ import wisp_sandbox as wisp
 path = wisp.install("v0.2.0", "/opt/wisp")   # returns /opt/wisp/wisp
 ```
 
-Wisp also needs a delegated cgroup v2 subtree; see
-[RESOURCE_LIMITS.md](../RESOURCE_LIMITS.md).
+Then run `wisp doctor` once to check the host; it names the fix for anything
+missing. From the first release with `wisp doctor` (after 0.2.0), Wisp gets its
+own cgroup from systemd. With 0.2.0, or without systemd, pass `cgroup_parent=`;
+see [RESOURCE_LIMITS.md](../RESOURCE_LIMITS.md).
 
 ## Use
 
 ```python
 import wisp_sandbox as wisp
 
-w = wisp.Wisp(cgroup_parent="/sys/fs/cgroup/.../wisp.service")   # checks the binary once
+w = wisp.Wisp()   # checks the binary once; takes cgroup_parent= if you prepared one
 
 # One command in a fresh sandbox.
 res = w.run(["python3", "-c", "print(2 + 2)"], rootfs="./alpine",

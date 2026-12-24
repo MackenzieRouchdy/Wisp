@@ -124,6 +124,17 @@ jobs:
           echo "$SHA256  $archive" | sha256sum --check
           mkdir "$RUNNER_TEMP/alpine"
           tar -xzf "$archive" -C "$RUNNER_TEMP/alpine"
+      # A stock runner blocks user namespaces and has no user systemd manager, like
+      # many servers: doctor must say so, and setup must be enough to fix it.
+      - name: wisp doctor and wisp setup on an unprepared host
+        run: |
+          cargo build --locked --release
+          sudo install -m 755 target/release/wisp /usr/local/bin/wisp
+          if wisp doctor; then echo "expected doctor to fail before setup"; exit 1; fi
+          if wisp setup; then echo "expected setup to list changes"; exit 1; fi
+          sudo wisp setup
+          wisp doctor
+          test "$(wisp --rootfs "$RUNNER_TEMP/alpine" -- /bin/echo hello)" = hello
       # Ubuntu blocks unprivileged user namespaces by default. The suite also needs
       # a user systemd manager, which a runner has no login session to start.
       - name: Enable user namespaces and the user systemd manager
