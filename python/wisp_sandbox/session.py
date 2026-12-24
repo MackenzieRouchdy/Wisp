@@ -10,10 +10,14 @@ from __future__ import annotations
 import json
 import queue
 import subprocess
+import sys
 import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from . import results as r
+# client.py imports this module last, so these exist by now. Importing them inside the
+# methods would fail when a session is stopped while Python is exiting.
+from .client import GRACE_SECONDS, _check_cmd, _close_pipe, _last_line, terminate
 from .config import SandboxConfig, _sandbox_path
 from .errors import SessionClosedError, SetupError, UsageError, WispError
 
@@ -33,8 +37,6 @@ class Session:
     """
 
     def __init__(self, wisp: "Wisp", config: SandboxConfig) -> None:
-        from .client import GRACE_SECONDS
-
         self._grace = GRACE_SECONDS
         self._eval_ms = 0
         if config.eval is not None and config.eval.mode == "each":
@@ -119,9 +121,11 @@ class Session:
 
     def _release(self) -> None:
         """Close the pipes of a ``wisp`` process that has exited."""
-        from .client import _close_pipe
-
         _close_pipe(self._proc.stdin)
+        if sys.is_finalizing():
+            # Python is exiting. The readers are frozen, so joining them
+            # or closing the pipes they read would fail or block; both go away with Python.
+            return
         for thread, pipe in zip(self._readers, (self._proc.stdout, self._proc.stderr)):
             thread.join(5)
             # Closing a pipe that is still being read would block.
@@ -133,8 +137,6 @@ class Session:
             return SessionClosedError(f"the session has ended ({self.summary.status})", summary=self.summary,
                                       stderr=self.stderr)
         # No summary: the session never started, or Wisp failed.
-        from .client import _last_line
-
         code = self._proc.returncode
         if code == 2:
             return UsageError(f"wisp session rejected the options: {_last_line(self.stderr)}", stderr=self.stderr,
@@ -151,8 +153,6 @@ class Session:
         sandbox runs out of memory the result has status ``oom`` and the
         session ends; later calls raise ``SessionClosedError``.
         """
-        from .client import _check_cmd
-
         request: Dict[str, Any] = {"cmd": _check_cmd(cmd)}
         if workdir is not None:
             request["workdir"] = _sandbox_path(workdir, "workdir")
@@ -216,8 +216,6 @@ class Session:
 
     def kill(self) -> None:
         """Stop the session at once. Wisp still cleans up its sandbox."""
-        from .client import terminate
-
         terminate(self._proc)
         self._release()
 

@@ -1,5 +1,9 @@
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 import unittest
 
 from support import FakeWispTest
@@ -91,6 +95,40 @@ class Sessions(FakeWispTest):
         self.assertTrue(s.closed)
         with self.assertRaises(wisp.WispError):
             s.exec(["/bin/true"])
+
+    def test_kill_while_python_exits(self):
+        # An object that owns a session may only be freed as Python shuts down: early on by
+        # the garbage collector, or late, when nothing can be imported any more.
+        script = '''if True:
+            import os
+            import sys
+            import wisp_sandbox as wisp
+            # Not a lambda: the SDK would keep this script's globals, and so the owner, alive.
+            wisp.client._require_linux = int
+
+            class Owner:
+                def __init__(self):
+                    self.session = wisp.Wisp(sys.argv[1]).session(rootfs="/r")
+                    self.session.exec(["/bin/true"])
+
+                def __del__(self, is_finalizing=sys.is_finalizing, write=os.write):
+                    assert is_finalizing(), "freed too early to test shutdown"
+                    self.session.kill()
+                    write(1, b"stopped" if self.session._proc.returncode is not None else b"running")
+
+            owner = Owner()
+            if sys.argv[2] == "early":
+                owner.cycle = owner
+                del owner
+        '''
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(wisp.__file__))}
+        for when in ("early", "late"):
+            with self.subTest(when):
+                started = time.monotonic()
+                p = subprocess.run([sys.executable, "-c", script, self.binary, when], env=env, capture_output=True,
+                                   text=True, timeout=60)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "stopped", ""))
+                self.assertLess(time.monotonic() - started, 4)
 
     def assert_pipes_closed(self, s):
         for name in ("stdin", "stdout", "stderr"):

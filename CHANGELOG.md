@@ -16,6 +16,9 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 - Sandboxes now have `/dev/shm`, `/dev/fd`, `/dev/stdin`, `/dev/stdout` and
   `/dev/stderr`. Without them, Python's `multiprocessing` and shell process
   substitution failed. `/dev/shm` counts against `--disk`.
+- Python SDK: `Session.kill()` works while Python is exiting, for example from a
+  `__del__` method. Before, it could raise an error, wait ten seconds or
+  crash Python, sometimes without stopping `wisp` itself.
 
 ## [0.4.0] - 2026-12-24
 
