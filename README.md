@@ -24,7 +24,8 @@ x86-64 and ARM64 numbers remain future work.
   folder, with every layer digest checked and hostile layer entries refused or
   dropped. `--image-config` then supplies the image's default env, working
   directory and command. There is no registry client; see [Images](#images).
-- Private `/proc` and four selected devices: null, zero, random, and urandom.
+- Private `/proc` and a minimal `/dev`: null, zero, random and urandom, links to
+  the standard streams, and a `/dev/shm` that counts against `--disk`.
 - Configurable cgroup v2 memory/swap, CPU, and task limits, scratch disk/inode
   limits, and a wall-clock timeout.
 - Capability removal, locked privilege restoration, `no_new_privs`, seccomp BPF,

@@ -81,7 +81,11 @@ each command exits or times out, PID 1 sends `kill(-1, SIGKILL)` inside the PID
 namespace and reaps all descendants so zero background processes survive
 between commands.
 
-Only the four provided device files receive separate write permissions. The
+Only the four provided device files and `/dev/shm` receive separate write
+permissions. `/dev/shm` is a `nosuid,nodev,noexec` directory on the scratch
+`tmpfs`, so it shares the `--disk`, `--disk-inodes` and memory limits. `/dev/fd`,
+`/dev/stdin`, `/dev/stdout` and `/dev/stderr` are links into `/proc/self/fd` and
+grant nothing that path did not. The
 policy never grants creation of character/block devices or driver-specific
 device ioctls. Landlock ABI 5 or newer is mandatory; the ruleset handles all
 filesystem rights through ABI 5, including cross-directory references,

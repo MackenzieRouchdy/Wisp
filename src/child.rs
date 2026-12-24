@@ -13,7 +13,7 @@ use std::{
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
-            fs::FileTypeExt,
+            fs::{symlink, FileTypeExt, PermissionsExt},
             process::{CommandExt, ExitStatusExt},
         },
     },
@@ -609,6 +609,23 @@ fn setup_and_exec(
         // Retain usable device access; don't add nodev to these bind mounts.
         sys::mount_fs(None, &target, None, 4096 | 32 | 2 | 8, None)?;
     }
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        contextual(symlink(target, merged.join("dev").join(name)), "link standard streams in /dev")?;
+    }
+    // POSIX shared memory and semaphores. Backed by the scratch tmpfs so that it
+    // counts against the same disk, inode and memory limits.
+    let shm = scratch.join("shm");
+    let shm_target = merged.join("dev/shm");
+    contextual(fs::create_dir(&shm), "prepare /dev/shm storage")?;
+    contextual(fs::set_permissions(&shm, fs::Permissions::from_mode(0o1777)), "prepare /dev/shm storage")?;
+    contextual(fs::create_dir(&shm_target), "prepare /dev/shm mountpoint")?;
+    sys::mount_fs(Some(shm.as_os_str()), &shm_target, None, 4096, None)?;
+    sys::mount_fs(None, &shm_target, None, 4096 | 32 | 2 | 4 | 8, None)?;
     contextual(env::set_current_dir(&merged), "enter merged filesystem")?;
     let old = format!(".oldroot-{}", spec.run_dir.file_name().unwrap().to_string_lossy());
     contextual(fs::create_dir(&old), "create old-root mountpoint")?;
