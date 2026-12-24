@@ -69,6 +69,14 @@ class RealWisp(unittest.TestCase):
         self.assertTrue(text.startswith("from stdin\nset\n"), text)
         self.assertNotIn("WISP_SDK_HOST_SECRET", text)
 
+    def test_loopback_setting(self):
+        script = ("nc -l -p 5555 -e /bin/echo served & sleep 0.3; "
+                  "nc -w 1 127.0.0.1 5555 </dev/null || echo unreachable")
+        for loopback, expected in ((True, b"served\n"), (False, b"unreachable\n"), (None, b"unreachable\n")):
+            with self.subTest(loopback=loopback):
+                res = self.run_sh(script, network=wisp.Network(loopback=loopback))
+                self.assertEqual(res.stdout, expected, res.stderr)
+
     def test_timeout_and_memory_limit_are_results(self):
         res = self.run_sh("sleep 5", limits=wisp.Limits(timeout_ms=300))
         self.assertEqual((res.status, res.exit_code, res.timed_out), ("timeout", 124, True))

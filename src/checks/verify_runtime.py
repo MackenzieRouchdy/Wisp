@@ -101,10 +101,40 @@ def run_checks(binary, base, parent):
                 abstract_name = f'wisp-network-check-{os.getpid()}'
                 host_unix.bind('\0' + abstract_name)
                 host_unix.listen()
-                for flags in [[], ['--net', 'deny']]:
+                for flags in [[], ['--net', 'deny'], ['--loopback', 'off']]:
                     p = invoke(['/bin/network-probe', str(host_tcp.getsockname()[1]), abstract_name], flags=flags)
                     assert f'namespace={os.readlink("/proc/self/ns/net")}' not in p.stdout
                     assert 'network_denied=1' in p.stdout
+                invoke(flags=['--loopback', 'on', '--check'])
+                for flags in [['--loopback', 'on'], ['--net', 'deny', '--loopback', 'on']]:
+                    p = invoke(['/bin/network-probe', 'loopback', str(host_tcp.getsockname()[1]), abstract_name], flags=flags)
+                    assert f'namespace={os.readlink("/proc/self/ns/net")}' not in p.stdout
+                    assert 'loopback_verified=1' in p.stdout
+                # A fresh evaluator sandbox gets the same setting.
+                eval_rep = Path(temporary) / 'loopback-eval.json'
+                for setting, code in [('on', 0), ('off', 1)]:
+                    invoke(['/bin/true'], flags=['--loopback', setting, '--report', str(eval_rep),
+                        '--eval-cmd', '/bin/network-probe', '--eval-arg', 'loopback',
+                        '--eval-arg', str(host_tcp.getsockname()[1]), '--eval-arg', abstract_name])
+                    verdict = json.loads(eval_rep.read_text())['eval']
+                    assert verdict['exit_code'] == code, verdict
+                # A server in one sandbox is reachable there, but not from another sandbox.
+                server = suite.start([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                    '--state-dir', str(state_dir), '--memory', '32MiB', '--pids', '16', '--timeout-ms', '10000',
+                    '--loopback', 'on', '--', '/bin/sh', '-c',
+                    'nc -lk -p 5555 -e /bin/echo served & '
+                    'until test "$(nc -w 1 127.0.0.1 5555 </dev/null 2>/dev/null)" = served; do sleep 0.05; done; '
+                    'echo ready; read -r line'],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                readable, _, _ = select.select([server.stdout], [], [], 5)
+                assert readable and server.stdout.readline().strip() == 'ready', 'loopback server never became reachable'
+                p = suite.execute([str(binary), '--rootfs', str(rootfs), '--cgroup-parent', str(parent),
+                    '--state-dir', str(state_dir), '--loopback', 'on', '--',
+                    '/bin/network-probe', 'loopback', '5555', abstract_name], capture_output=True, text=True, timeout=8)
+                assert p.returncode == 0 and 'loopback_verified=1' in p.stdout, (p.returncode, p.stdout, p.stderr)
+                assert server.poll() is None
+                server.communicate('done\n', timeout=5)
+                assert server.returncode == 0 and not suite.groups() and not suite.storage()
                 dns = invoke(['/bin/busybox', 'nslookup', '-timeout=1', '-retry=1',
                               'sandbox-network-test.invalid', '192.0.2.53'], expected=1)
                 assert any(message in dns.stdout + dns.stderr for message in ['Network unreachable', 'Network is unreachable']), (dns.stdout, dns.stderr)
@@ -209,6 +239,16 @@ def run_checks(binary, base, parent):
                 assert pdoc['network']['connections_allowed'] == 4, pdoc
                 assert pdoc['network']['connections_denied'] == 4, pdoc
                 assert pdoc['network']['bytes_sent'] > 0 and pdoc['network']['bytes_received'] > 0, pdoc
+
+                # Loopback stays available with the proxy unless it is turned off.
+                private = ['--net', 'proxy', '--net-allow-private', '--net-allow', f'127.0.0.1:{http_port}']
+                invoke(flags=[*private, '--loopback', 'off', '--check'])
+                p = invoke(['/bin/network-probe', 'proxy-only', str(http_port), str(blocked_port)],
+                           flags=[*private, '--loopback', 'off'], timeout_ms=4000)
+                assert 'proxy_only_verified=1' in p.stdout, p.stdout
+                for flags in [private, [*private, '--loopback', 'on']]:
+                    p = invoke(['/bin/network-probe', 'loopback', str(blocked_port), proxy_abstract], flags=flags, timeout_ms=4000)
+                    assert 'loopback_verified=1' in p.stdout, p.stdout
 
                 # Without --net-allow-private, loopback/localhost/metadata stay blocked even if listed.
                 priv_rep = Path(temporary) / 'proxy-private-report.json'

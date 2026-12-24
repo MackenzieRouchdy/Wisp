@@ -2,7 +2,7 @@ use crate::{
     cli::EnvVar,
     hardening,
     linux as sys,
-    network::{self, VerifyMode},
+    network,
     session, signals,
 };
 use std::{
@@ -29,6 +29,9 @@ pub struct Spec<'a> {
     pub disk_inodes: u64,
     pub export_upper: bool,
     pub net_proxy: bool,
+    /// Whether the workload may use loopback. The interface is also up for the
+    /// proxy; if this is false then, only the proxy's port is reachable.
+    pub loopback: bool,
     pub session_mode: bool,
     pub parent_network: &'a Path,
     pub workdir: &'a Path,
@@ -480,13 +483,16 @@ fn setup_and_exec(
     if !spec.session_mode && spec.command.is_empty() != spec.check {
         return Err("invalid internal workload arguments".into());
     }
-    network::verify(spec.parent_network, VerifyMode::Deny)?;
+    network::verify(spec.parent_network, false)?;
+
+    let interface_up = spec.loopback || proxy_sock.is_some();
+    if interface_up {
+        network::bring_up_loopback()?;
+    }
 
     let proxy_port = if let Some(sock) = proxy_sock {
-        // Bring up the isolated loopback interface and bind the proxy listener
-        // before dropping capabilities, then hand the listener FD to the host
-        // supervisor and drop the child's copy before hardening.
-        network::bring_up_loopback()?;
+        // Bind the proxy listener, then hand its FD to the host supervisor and
+        // drop the child's copy before hardening.
         let (listener, port) = network::bind_proxy_listener()?;
         sys::send_fd(sock.as_fd(), listener.as_fd())
             .map_err(|e| format!("send proxy listener descriptor to supervisor: {e}"))?;
@@ -658,13 +664,9 @@ fn setup_and_exec(
         spec.writable,
         spec.allow_exec,
         session_sock.as_ref().map(|_| 3),
+        proxy_port.filter(|_| !spec.loopback),
     )?;
-    let verify_mode = if proxy_port.is_some() {
-        VerifyMode::ProxyLoopbackUp
-    } else {
-        VerifyMode::Deny
-    };
-    network::verify(spec.parent_network, verify_mode)?;
+    network::verify(spec.parent_network, interface_up)?;
     if spec.workdir != Path::new("/") {
         contextual(
             env::set_current_dir(spec.workdir),

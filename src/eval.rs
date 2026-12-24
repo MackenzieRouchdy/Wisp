@@ -114,6 +114,7 @@ pub fn run_fresh_eval(
     rootfs: &Path,
     cgroup_parent: &Path,
     state_dir: Option<&Path>,
+    loopback: Option<bool>,
     limits: &Limits,
     orig_inputs: &[Transfer],
     orig_inputs_dir: Option<&Path>,
@@ -126,6 +127,7 @@ pub fn run_fresh_eval(
         rootfs,
         cgroup_parent,
         state_dir,
+        loopback,
         limits,
         orig_inputs,
         orig_inputs_dir,
@@ -144,6 +146,7 @@ fn run_fresh_eval_inner(
     rootfs: &Path,
     cgroup_parent: &Path,
     state_dir: Option<&Path>,
+    loopback: Option<bool>,
     limits: &Limits,
     orig_inputs: &[Transfer],
     orig_inputs_dir: Option<&Path>,
@@ -265,6 +268,9 @@ fn run_fresh_eval_inner(
         .arg("deny")
         .arg("--workdir")
         .arg(&eval.workdir);
+    if let Some(on) = loopback {
+        cmd.arg("--loopback").arg(if on { "on" } else { "off" });
+    }
     if let Some(sd) = state_dir {
         cmd.arg("--state-dir").arg(sd);
     }

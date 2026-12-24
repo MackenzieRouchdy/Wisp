@@ -3,8 +3,8 @@
 use std::{
     ffi::{c_int, c_ulong},
     fs,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket},
-    os::fd::AsRawFd,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener},
+    os::{fd::AsRawFd, unix::net::UnixDatagram},
     path::{Path, PathBuf},
 };
 
@@ -72,12 +72,6 @@ impl NetworkPolicy {
     pub fn is_proxy(&self) -> bool {
         matches!(self, Self::Proxy(_))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifyMode {
-    Deny,
-    ProxyLoopbackUp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,8 +347,10 @@ pub fn namespace_id() -> Result<PathBuf, String> {
 }
 
 fn query_lo_flags() -> Result<u16, String> {
+    // Interface ioctls work on any socket. A UNIX one is still allowed after
+    // hardening, when UDP may not be.
     let socket =
-        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("cannot inspect loopback state: {e}"))?;
+        UnixDatagram::unbound().map_err(|e| format!("cannot inspect loopback state: {e}"))?;
     let mut request = InterfaceRequest {
         name: [0; 16],
         data: [0; 24],
@@ -370,10 +366,10 @@ fn query_lo_flags() -> Result<u16, String> {
 }
 
 /// Bring up the isolated `lo` interface inside the child network namespace so
-/// the sandbox can connect to the host-held loopback proxy listener. Must be
-/// called before capabilities are dropped.
+/// programs in the sandbox can reach each other, or the host-held proxy
+/// listener. Must be called before capabilities are dropped.
 pub fn bring_up_loopback() -> Result<(), String> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
+    let socket = UnixDatagram::unbound()
         .map_err(|e| format!("cannot configure loopback interface: {e}"))?;
     let mut request = InterfaceRequest {
         name: [0; 16],
@@ -414,7 +410,7 @@ pub fn bind_proxy_listener() -> Result<(TcpListener, u16), String> {
     Ok((listener, port))
 }
 
-pub fn verify(parent_namespace: &Path, mode: VerifyMode) -> Result<(), String> {
+pub fn verify(parent_namespace: &Path, loopback_up: bool) -> Result<(), String> {
     if namespace_id()? == *parent_namespace {
         return Err(
             "network isolation unavailable: child still shares the parent's network namespace"
@@ -434,17 +430,9 @@ pub fn verify(parent_namespace: &Path, mode: VerifyMode) -> Result<(), String> {
         ));
     }
     let flags = query_lo_flags()?;
-    match mode {
-        VerifyMode::Deny => {
-            if flags & IFF_UP != 0 {
-                return Err("deny networking requires loopback to remain down".into());
-            }
-        }
-        VerifyMode::ProxyLoopbackUp => {
-            if flags & IFF_UP == 0 {
-                return Err("proxy networking requires isolated loopback to be up".into());
-            }
-        }
+    if (flags & IFF_UP != 0) != loopback_up {
+        let expected = if loopback_up { "up" } else { "down" };
+        return Err(format!("isolated loopback must be {expected}"));
     }
     let routes = fs::read_to_string("/proc/self/net/route")
         .map_err(|e| format!("cannot inspect isolated IP routes: {e}"))?;

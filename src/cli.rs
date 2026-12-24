@@ -42,6 +42,7 @@ Options (all limits are enforced; unavailable features are errors):\n\
   --max-rootfs-bytes BYTES Maximum total bytes written by --export-rootfs (default: 4GiB)\n\
   --max-rootfs-files COUNT Maximum total entries written by --export-rootfs (default: 200000)\n\
   --net MODE               Network mode: deny (default) or proxy (HTTP/HTTPS/SOCKS5 allowlist)\n\
+  --loopback on|off        Networking between programs inside the sandbox (default: off with --net deny, on with --net proxy)\n\
   --net-allow HOST[:PORT]  Allow outbound proxy target (repeatable; default port 443; supports *.domain.tld)\n\
   --net-allow-private      Allow proxy connections to private/loopback/link-local IPs (default: blocked)\n\
   --max-net-bytes BYTES    Maximum total proxied bytes per run (default: 64MiB)\n\
@@ -186,11 +187,20 @@ pub struct Config {
     pub export_rootfs: Option<PathBuf>,
     pub rootfs_limits: ExportLimits,
     pub network: NetworkPolicy,
+    /// `--loopback`, or `None` for the default of the network mode.
+    pub loopback: Option<bool>,
     pub eval: Option<EvalConfig>,
     /// Internal (`wisp import --sandbox`): run Wisp's importer as the workload.
     pub internal_unpack: bool,
     /// Internal: `--export-rootfs` collects only this sandbox directory.
     pub export_subtree: Option<PathBuf>,
+}
+
+impl Config {
+    /// Whether programs in the sandbox may reach each other over loopback.
+    pub fn loopback_enabled(&self) -> bool {
+        self.loopback.unwrap_or(self.network.is_proxy())
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -697,6 +707,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
     let mut inputs: Vec<Transfer> = Vec::new();
     let mut exports: Vec<Transfer> = Vec::new();
     let mut net_mode_proxy = false;
+    let mut loopback: Option<bool> = None;
     let mut net_allow: Vec<AllowRule> = Vec::new();
     let mut net_allow_private = false;
     let mut max_net_bytes: Option<u64> = None;
@@ -771,6 +782,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
             | "--max-rootfs-bytes"
             | "--max-rootfs-files"
             | "--net"
+            | "--loopback"
             | "--net-allow"
             | "--max-net-bytes"
             | "--max-net-conns"
@@ -807,6 +819,13 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
                                     .into(),
                             );
                         }
+                    }
+                    "--loopback" => {
+                        loopback = Some(match value.to_str() {
+                            Some("on") => true,
+                            Some("off") => false,
+                            _ => return Err("--loopback must be on or off".into()),
+                        });
                     }
                     "--net-allow" => {
                         let raw = value
@@ -1214,6 +1233,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, St
         export_rootfs,
         rootfs_limits,
         network,
+        loopback,
         eval,
         internal_unpack,
         export_subtree,
@@ -1366,6 +1386,30 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["--rootfs", "/base", "--check", "--", "/bin/true"]).is_err());
+    }
+    #[test]
+    fn loopback_is_independent_of_the_network_mode() {
+        let proxy = ["--net", "proxy", "--net-allow", "example.com"];
+        for (net, flag, expected) in [
+            (&[][..], None, false),
+            (&[][..], Some("on"), true),
+            (&[][..], Some("off"), false),
+            (&proxy[..], None, true),
+            (&proxy[..], Some("on"), true),
+            (&proxy[..], Some("off"), false),
+        ] {
+            let mut args = vec!["--rootfs", "/base", "--check"];
+            args.extend(net);
+            args.extend(flag.iter().flat_map(|value| ["--loopback", *value]));
+            let config = parse_run(&args);
+            assert_eq!(config.loopback_enabled(), expected, "{args:?}");
+            assert_eq!(config.network.is_proxy(), !net.is_empty());
+        }
+        for bad in [&["--loopback"][..], &["--loopback", "yes"], &["--loopback", "on", "--loopback", "on"]] {
+            let args = [&["--rootfs", "/base", "--check"], bad].concat();
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        assert!(parse(&["--recover", "--loopback", "on"]).is_err());
     }
     #[test]
     fn writable_paths_are_explicit_absolute_and_repeatable() {
