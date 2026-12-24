@@ -11,6 +11,12 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- A workflow that publishes the Python SDK to PyPI as `wisp-sandbox` from a
+  `python-vX.Y.Z` tag. The SDK has its own version number. Its packages now
+  include the license texts.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
