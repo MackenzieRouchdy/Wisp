@@ -1,0 +1,73 @@
+name: SWE-bench check for mini-swe-agent PR 1152 (temporary)
+
+# Compares mini-swe-agent environments on official x86-64 SWE-bench images, at the exact commit of
+# https://github.com/SWE-agent/mini-swe-agent/pull/1152. The tasks are the first one of every repository
+# in SWE-bench Verified. Known fixes are graded; no language model is involved.
+on:
+  push:
+    branches: [swebench-pr1152-check]
+
+permissions:
+  contents: read
+
+env:
+  MSWEA_CONFIGURED: 'true'
+
+jobs:
+  check:
+    name: ${{ matrix.instance }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {instance: astropy__astropy-12907, order: 0}
+          - {instance: django__django-10097, order: 1}
+          - {instance: matplotlib__matplotlib-13989, order: 2}
+          - {instance: mwaskom__seaborn-3069, order: 3}
+          - {instance: pallets__flask-5014, order: 4}
+          - {instance: psf__requests-1142, order: 5}
+          - {instance: pydata__xarray-2905, order: 6}
+          - {instance: pylint-dev__pylint-4551, order: 7}
+          - {instance: pytest-dev__pytest-10051, order: 8}
+          - {instance: scikit-learn__scikit-learn-10297, order: 9}
+          - {instance: sphinx-doc__sphinx-10323, order: 10}
+          - {instance: sympy__sympy-11618, order: 11}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install mini-swe-agent at the PR commit
+        run: |
+          git clone -q -b wisp-environment https://github.com/MackenzieRouchdy/mini-swe-agent.git "$RUNNER_TEMP/msa"
+          cd "$RUNNER_TEMP/msa"
+          git checkout -q c0536c44307495fe9d4ead0e016c361043315acc
+          pip install -q -e '.[wisp]' swebench==4.1.0 pytest pytest-asyncio
+      - name: Install wisp, skopeo and apptainer
+        run: |
+          mkdir -p "$HOME/bin"
+          python -c "import wisp_sandbox as w; print(w.__version__, w.install('v0.4.1', '$HOME/bin'))"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          sudo "$HOME/bin/wisp" setup
+          "$HOME/bin/wisp" doctor
+          which skopeo || { sudo apt-get update -q && sudo apt-get install -yq skopeo; }
+          wget -q -O /tmp/apptainer.deb https://github.com/apptainer/apptainer/releases/download/v1.6.1/apptainer_1.6.1-trixie%2B_amd64.deb
+          sudo apt-get install -yq /tmp/apptainer.deb && sudo ln -sf /usr/bin/apptainer /usr/bin/singularity
+          uname -m; nproc; free -g; df -h /; docker --version; apptainer --version
+      - name: Wisp environment tests
+        run: cd "$RUNNER_TEMP/msa" && python -m pytest -v tests/environments/extra/test_wisp.py tests/environments/extra/test_wisp_execute.py
+      - name: Timing
+        if: always()
+        run: python swebench-check/timing.py '${{ matrix.instance }}' '${{ matrix.order }}'
+      - name: Grade in Docker and Wisp
+        if: always()
+        run: python swebench-check/grade.py '${{ matrix.instance }}' docker,wisp "$RUNNER_TEMP/logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.instance }}
+          path: ${{ runner.temp }}/logs
