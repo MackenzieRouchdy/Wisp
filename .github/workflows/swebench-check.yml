@@ -1,0 +1,56 @@
+name: SWE-bench x86-64 check (temporary)
+
+# Compares Docker and Wisp on official SWE-bench images through the mini-swe-agent adapter.
+on:
+  push:
+    branches: [swebench-x86-check]
+
+permissions:
+  contents: read
+
+jobs:
+  grade:
+    name: ${{ matrix.instance }}
+    strategy:
+      fail-fast: false
+      matrix:
+        instance:
+          - django__django-11099
+          - sympy__sympy-20590
+          - scikit-learn__scikit-learn-14894
+          - astropy__astropy-14995
+          - sphinx-doc__sphinx-8721
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install mini-swe-agent with the adapter
+        run: |
+          git clone -q https://github.com/SWE-agent/mini-swe-agent.git "$RUNNER_TEMP/msa"
+          cd "$RUNNER_TEMP/msa"
+          git checkout -q eea7bc9
+          git apply "$GITHUB_WORKSPACE/swebench-check/adapter.patch"
+          pip install -q -e '.[wisp]' swebench==4.1.0
+      - name: Install the released wisp and prepare the host
+        run: |
+          mkdir -p "$HOME/bin"
+          python -c "import wisp_sandbox as w; print(w.__version__, w.install('v0.4.1', '$HOME/bin'))"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          sudo "$HOME/bin/wisp" setup
+          "$HOME/bin/wisp" doctor
+          which skopeo || { sudo apt-get update -q && sudo apt-get install -yq skopeo; }
+          uname -m; free -g; df -h "$HOME" /
+      - name: Grade in Docker and Wisp
+        env:
+          MSWEA_CONFIGURED: 'true'
+        run: python swebench-check/grade.py '${{ matrix.instance }}' docker,wisp "$RUNNER_TEMP/logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.instance }}
+          path: ${{ runner.temp }}/logs

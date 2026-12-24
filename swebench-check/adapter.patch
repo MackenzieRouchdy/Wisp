@@ -1,0 +1,468 @@
+diff --git a/docs/advanced/environments.md b/docs/advanced/environments.md
+index 7d672755..604153bb 100644
+--- a/docs/advanced/environments.md
++++ b/docs/advanced/environments.md
+@@ -30,3 +30,5 @@ On top, there are a few more specialized environment classes that you can use:
+ 
+ * **`contree`** ([`ContreeEnvironment`](../reference/environments/contree.md)) - Uses [ConTree](https://contree.dev/) for safe code execution sandboxing. Platform that built for agents and supports Git-like execution.
+ 
++* **`wisp`** ([`WispEnvironment`](../reference/environments/wisp.md)) - **Linux only**. Uses [Wisp](https://github.com/MackenzieRouchdy/Wisp) to run container images in rootless sandboxes without a daemon. No network access by default. Experimental.
++
+diff --git a/docs/advanced/global_configuration.md b/docs/advanced/global_configuration.md
+index 9b90db42..bed6df00 100644
+--- a/docs/advanced/global_configuration.md
++++ b/docs/advanced/global_configuration.md
+@@ -126,6 +126,18 @@ MSWEA_DOCKER_EXECUTABLE="docker"
+ # Path/name to the bubblewrap executable
+ # (default: "bwrap")
+ MSWEA_BUBBLEWRAP_EXECUTABLE="bwrap"
++
++# Path to the wisp executable
++# (default: $WISP_BIN, then "wisp" on the PATH)
++MSWEA_WISP_EXECUTABLE="/path/to/wisp"
++
++# Path/name to the skopeo executable, which downloads images for the wisp environment
++# (default: "skopeo")
++MSWEA_SKOPEO_EXECUTABLE="skopeo"
++
++# Where the wisp environment keeps unpacked images
++# (default: "~/.cache/mini-swe-agent/wisp")
++MSWEA_WISP_CACHE_DIR="/path/to/cache"
+ ```
+ 
+ ## Default run files
+diff --git a/docs/reference/environments/wisp.md b/docs/reference/environments/wisp.md
+new file mode 100644
+index 00000000..5473aa9a
+--- /dev/null
++++ b/docs/reference/environments/wisp.md
+@@ -0,0 +1,55 @@
++# Wisp
++
++!!! note "Wisp Environment class"
++
++    - [Read on GitHub](https://github.com/swe-agent/mini-swe-agent/blob/main/src/minisweagent/environments/extra/wisp.py)
++    - Requires Linux and Python 3.11+
++
++    ??? note "Full source code"
++
++        ```python
++        --8<-- "src/minisweagent/environments/extra/wisp.py"
++        ```
++
++::: minisweagent.environments.extra.wisp
++
++## Setup
++
++1. Install the dependencies:
++   ```bash
++   pip install "mini-swe-agent[wisp]"
++   ```
++
++2. Install [skopeo](https://github.com/containers/skopeo/blob/main/install.md), which downloads the images.
++
++3. Install the `wisp` binary (0.4.1 or newer) and put it on your `PATH`:
++   ```bash
++   python -c "import wisp_sandbox; print(wisp_sandbox.install('v0.4.1', '$HOME/.local/bin'))"
++   ```
++
++4. Check that your machine supports it. Every failed check comes with its fix:
++   ```bash
++   wisp doctor
++   ```
++
++## Usage
++
++```bash
++mini-extra swebench \
++    --subset verified \
++    --split test \
++    --workers 4 \
++    --environment-class wisp
++```
++
++## Differences from Docker
++
++- There is no network access by default. Set `network_allow` to a list of hosts, e.g., `["pypi.org", "files.pythonhosted.org"]`,
++  to reach them through a proxy. Programs must support the `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` environment variables.
++- Files written in the sandbox are kept in memory and count towards both `disk` and `memory`.
++- Exceeding `memory` ends the whole sandbox, not just the command.
++- Background processes are stopped when the command that started them returns.
++- Output is limited to 1 MiB per command.
++- The image must match the architecture of your machine. The official SWE-bench images are x86-64 only.
++
++{% include-markdown "../../_footer.md" %}
+diff --git a/mkdocs.yml b/mkdocs.yml
+index ea2fe33a..318d6b22 100644
+--- a/mkdocs.yml
++++ b/mkdocs.yml
+@@ -107,6 +107,7 @@ nav:
+       - "SwerexDockerEnvironment": "reference/environments/swerex_docker.md"
+       - "BubblewrapEnvironment": "reference/environments/bubblewrap.md"
+       - "ContreeEnvironment": "reference/environments/contree.md"
++      - "WispEnvironment": "reference/environments/wisp.md"
+       - "SwerexModalEnvironment": "reference/environments/swerex_modal.md"
+     - Run Scripts:
+       - "Hello World": "reference/run/hello_world.md"
+diff --git a/pyproject.toml b/pyproject.toml
+index 894d190c..aa90fea8 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -53,6 +53,7 @@ full = [
+     "swe-rex>=1.4.0",
+     "mini-swe-agent[modal]",
+     "mini-swe-agent[contree]",
++    "mini-swe-agent[wisp]",
+ ]
+ 
+ modal = [
+@@ -81,6 +82,10 @@ contree = [
+     "contree-sdk>=0.2.0,<0.5",  # 0.5 removed ContreeSync, see environments/extra/contree.py
+ ]
+ 
++wisp = [
++    "wisp-sandbox>=0.2.1; python_version >= '3.11'",
++]
++
+ [project.urls]
+ Documentation = "https://mini-swe-agent.com/latest/"
+ Repository = "https://github.com/SWE-agent/mini-swe-agent"
+diff --git a/src/minisweagent/environments/README.md b/src/minisweagent/environments/README.md
+index ef8c23de..290f8dca 100644
+--- a/src/minisweagent/environments/README.md
++++ b/src/minisweagent/environments/README.md
+@@ -9,4 +9,5 @@
+ * `extra/swerex_docker.py` - Execute environments with docker via [swerex](https://github.com/swe-agent/swe-rex)
+ * `extra/swerex_modal.py` - Execute environments with [Modal](https://modal.com) via [swerex](https://github.com/swe-agent/swe-rex)
+ * `extra/bubblewrap.py` - Execute environments with [bubblewrap](https://github.com/containers/bubblewrap)
++* `extra/wisp.py` - Execute environments with [Wisp](https://github.com/MackenzieRouchdy/Wisp)
+ 
+diff --git a/src/minisweagent/environments/__init__.py b/src/minisweagent/environments/__init__.py
+index 08ae2c65..8e056183 100644
+--- a/src/minisweagent/environments/__init__.py
++++ b/src/minisweagent/environments/__init__.py
+@@ -13,6 +13,7 @@ _ENVIRONMENT_MAPPING = {
+     "swerex_modal": "minisweagent.environments.extra.swerex_modal.SwerexModalEnvironment",
+     "bubblewrap": "minisweagent.environments.extra.bubblewrap.BubblewrapEnvironment",
+     "contree": "minisweagent.environments.extra.contree.ContreeEnvironment",
++    "wisp": "minisweagent.environments.extra.wisp.WispEnvironment",
+ }
+ 
+ 
+diff --git a/src/minisweagent/environments/extra/wisp.py b/src/minisweagent/environments/extra/wisp.py
+new file mode 100644
+index 00000000..bde6bf72
+--- /dev/null
++++ b/src/minisweagent/environments/extra/wisp.py
+@@ -0,0 +1,184 @@
++"""
++[Wisp](https://github.com/MackenzieRouchdy/Wisp) is a rootless, daemonless Linux sandbox.
++Every environment is one Wisp session with its own disposable overlay on a shared read-only root filesystem,
++so parallel instances never see each other's changes.
++
++!!! warning
++    This environment is experimental and only works on Linux.
++"""
++
++import fcntl
++import hashlib
++import logging
++import os
++import platform
++import shutil
++import subprocess
++import tempfile
++from pathlib import Path
++from typing import Any
++
++import wisp_sandbox as wisp
++from pydantic import BaseModel
++
++from minisweagent.exceptions import Submitted
++from minisweagent.utils.serialize import recursive_merge
++
++
++class WispEnvironmentConfig(BaseModel):
++    image: str
++    """Image in skopeo notation, e.g. `docker://docker.io/library/python:3.12`."""
++    cwd: str = "/"
++    """Working directory in which to execute commands."""
++    env: dict[str, str] = {}
++    """Environment variables to set in the sandbox."""
++    forward_env: list[str] = []
++    """Host environment variables to forward. `env` takes precedence."""
++    timeout: int = 30
++    """Timeout for executing commands in the sandbox."""
++    interpreter: list[str] = ["bash", "-lc"]
++    """Interpreter to use to execute commands. The command is appended as last argument."""
++    executable: str | None = os.getenv("MSWEA_WISP_EXECUTABLE")
++    """Path to the wisp binary. Default: `$WISP_BIN`, then `wisp` on the `PATH`."""
++    skopeo_executable: str = os.getenv("MSWEA_SKOPEO_EXECUTABLE", "skopeo")
++    """Path to skopeo, which downloads the images."""
++    cache_dir: Path = Path(os.getenv("MSWEA_WISP_CACHE_DIR", Path.home() / ".cache" / "mini-swe-agent" / "wisp"))
++    """Unpacked images are kept here and shared (read-only) between environments.
++    An image is downloaded only once: delete its folder to pick up a changed tag."""
++    pull_timeout: int = 1200
++    """Timeout in seconds for downloading and for unpacking an image."""
++    max_image_size: str = "20GiB"
++    """Largest image to accept, compressed or unpacked."""
++    session_timeout: int = 2 * 60 * 60
++    """Max duration in seconds to keep the sandbox running."""
++    memory: str = "4GiB"
++    """Memory limit. Includes files written in the sandbox (see `disk`).
++    Exceeding it ends the sandbox, so all later commands fail."""
++    disk: str = "2GiB"
++    """Limit for files written in the sandbox. They are kept in memory."""
++    disk_inodes: int = 200_000
++    pids: int = 1024
++    cpu_percent: int = 100
++    """CPU limit; 100 is one core."""
++    network_allow: list[str] = []
++    """`HOST[:PORT]` entries reachable through Wisp's proxy. The default is no network access."""
++    loopback: bool = True
++    """Let programs in the sandbox reach each other over localhost, e.g., tests that start a server."""
++
++
++class WispEnvironment:
++    def __init__(self, *, config_class: type = WispEnvironmentConfig, logger: logging.Logger | None = None, **kwargs):
++        """Executes commands in a Wisp sandbox. See `WispEnvironmentConfig` for kwargs."""
++        self.logger = logger or logging.getLogger("minisweagent.environment")
++        self.config = config_class(**kwargs)
++        self.wisp = wisp.Wisp(self.config.executable)
++        forwarded = {key: os.environ[key] for key in self.config.forward_env if key in os.environ}
++        self.session = self.wisp.session(
++            rootfs=self._get_image(),
++            workdir=self.config.cwd,
++            env={"HOME": "/root"} | forwarded | self.config.env,
++            writable=["/"],
++            limits=wisp.Limits(
++                memory=self.config.memory,
++                disk=self.config.disk,
++                disk_inodes=self.config.disk_inodes,
++                pids=self.config.pids,
++                cpu_percent=self.config.cpu_percent,
++                timeout_ms=self.config.session_timeout * 1000,
++                idle_timeout_ms=self.config.session_timeout * 1000,
++            ),
++            network=wisp.Network(
++                "proxy" if self.config.network_allow else "deny",
++                allow=self.config.network_allow,
++                loopback=self.config.loopback,
++            ),
++        )
++        # Images rely on their runtime to provide the localhost entry
++        setup = "grep -qs localhost /etc/hosts || echo '127.0.0.1 localhost' >> /etc/hosts"
++        result = self.session.exec(["/bin/sh", "-c", setup], workdir="/")
++        if result.exit_code != 0:
++            raise RuntimeError(f"Error preparing sandbox: {result.stderr or result.error}")
++
++    def _get_image(self) -> wisp.Image:
++        """Download and unpack the image unless it is cached. Safe to call from parallel workers."""
++        self.config.cache_dir.mkdir(parents=True, exist_ok=True)
++        image_dir = self.config.cache_dir / hashlib.sha256(self.config.image.encode()).hexdigest()[:16]
++        with open(f"{image_dir}.lock", "w") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            if image_dir.exists():
++                return wisp.Image.from_dir(image_dir)
++            download_dir = Path(tempfile.mkdtemp(prefix="download-", dir=self.config.cache_dir))
++            try:
++                cmd = [self.config.skopeo_executable, "copy", self.config.image, f"oci:{download_dir}/image:latest"]
++                subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=self.config.pull_timeout)
++                return self.wisp.import_image(
++                    download_dir / "image",
++                    image_dir,
++                    max_image_bytes=self.config.max_image_size,
++                    max_rootfs_bytes=self.config.max_image_size,
++                    max_rootfs_files=2_000_000,
++                    timeout=self.config.pull_timeout,
++                )
++            except subprocess.CalledProcessError as e:
++                raise RuntimeError(f"Error downloading image {self.config.image}: {e.stderr}") from e
++            finally:
++                shutil.rmtree(download_dir, ignore_errors=True)
++
++    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
++        """Execute a command in the sandbox and return the result as a dict."""
++        timeout = timeout or self.config.timeout
++        result = self.session.exec(
++            # Wisp captures stdout and stderr separately; merge them inside the sandbox to keep their order
++            ["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", *self.config.interpreter, action.get("command", "")],
++            workdir=cwd or self.config.cwd,
++            timeout_ms=timeout * 1000,
++        )
++        output = {"output": result.stdout, "returncode": result.exit_code, "exception_info": ""}
++        if result.status not in ("exited", "signaled"):
++            message = f"timed out after {timeout} seconds" if result.status == "timeout" else result.error
++            output |= {
++                "returncode": -1,
++                "exception_info": f"An error occurred while executing the command: {message or result.status}",
++                "extra": {
++                    "exception_type": "TimeoutExpired" if result.status == "timeout" else result.status,
++                    "exception": message or result.status,
++                },
++            }
++        self._check_finished(output)
++        return output
++
++    def _check_finished(self, output: dict):
++        """Raises Submitted if the output indicates task completion."""
++        lines = output.get("output", "").lstrip().splitlines(keepends=True)
++        if lines and lines[0].strip() == "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" and output["returncode"] == 0:
++            submission = "".join(lines[1:])
++            raise Submitted(
++                {
++                    "role": "exit",
++                    "content": submission,
++                    "extra": {"exit_status": "Submitted", "submission": submission},
++                }
++            )
++
++    def get_template_vars(self, **kwargs) -> dict[str, Any]:
++        return recursive_merge(self.config.model_dump(mode="json"), platform.uname()._asdict(), kwargs)
++
++    def serialize(self) -> dict:
++        return {
++            "info": {
++                "config": {
++                    "environment": self.config.model_dump(mode="json"),
++                    "environment_type": f"{self.__class__.__module__}.{self.__class__.__name__}",
++                }
++            }
++        }
++
++    def cleanup(self):
++        """Stop the sandbox and discard its files."""
++        if getattr(self, "session", None) is not None:  # not set if init fails early
++            self.session.kill()
++            self.session = None
++
++    def __del__(self):
++        """Cleanup sandbox when object is destroyed."""
++        self.cleanup()
+diff --git a/src/minisweagent/run/benchmarks/swebench.py b/src/minisweagent/run/benchmarks/swebench.py
+index 1872e2c4..184bf9e7 100644
+--- a/src/minisweagent/run/benchmarks/swebench.py
++++ b/src/minisweagent/run/benchmarks/swebench.py
+@@ -82,7 +82,7 @@ def get_sb_environment(config: dict, instance: dict) -> Environment:
+     image_name = get_swebench_docker_image_name(instance)
+     if env_config["environment_class"] in ["docker", "swerex_docker", "swerex_modal"]:
+         env_config["image"] = image_name
+-    elif env_config["environment_class"] in ["singularity", "contree"]:
++    elif env_config["environment_class"] in ["singularity", "contree", "wisp"]:
+         env_config["image"] = "docker://" + image_name
+ 
+     env = get_environment(env_config)
+diff --git a/tests/environments/extra/test_wisp.py b/tests/environments/extra/test_wisp.py
+new file mode 100644
+index 00000000..bd5a22b1
+--- /dev/null
++++ b/tests/environments/extra/test_wisp.py
+@@ -0,0 +1,108 @@
++import os
++import shutil
++
++import pytest
++
++from minisweagent.exceptions import Submitted
++
++pytest.importorskip("wisp_sandbox")
++
++from minisweagent.environments.extra.wisp import WispEnvironment
++
++pytestmark = [
++    pytest.mark.slow,
++    pytest.mark.skipif(
++        not (os.getenv("MSWEA_WISP_EXECUTABLE") or os.getenv("WISP_BIN") or shutil.which("wisp"))
++        or not shutil.which(os.getenv("MSWEA_SKOPEO_EXECUTABLE", "skopeo")),
++        reason="wisp or skopeo not available",
++    ),
++]
++
++
++@pytest.fixture
++def make_env():
++    envs = []
++
++    def _make_env(**kwargs) -> WispEnvironment:
++        envs.append(
++            WispEnvironment(
++                **{"image": "docker://docker.io/library/python:3.11-slim", "memory": "512MiB", "disk": "128MiB"}
++                | kwargs
++            )
++        )
++        return envs[-1]
++
++    yield _make_env
++    for env in envs:
++        env.cleanup()
++
++
++def test_wisp_execute(make_env, monkeypatch):
++    """Output order, exit codes, working directory and environment variables."""
++    monkeypatch.setenv("FORWARDED", "from_host")
++    monkeypatch.setenv("OVERRIDDEN", "from_host")
++    monkeypatch.setenv("NOT_FORWARDED", "from_host")
++    env = make_env(cwd="/tmp", env={"OVERRIDDEN": "from_config"}, forward_env=["FORWARDED", "OVERRIDDEN", "UNSET"])
++    assert env.execute({"command": "echo a; echo b >&2; echo c; exit 42"}) == {
++        "output": "a\nb\nc\n",
++        "returncode": 42,
++        "exception_info": "",
++    }
++    command = {"command": "echo $PWD $FORWARDED $OVERRIDDEN ${NOT_FORWARDED:-unset}"}
++    assert env.execute(command)["output"] == "/tmp from_host from_config unset\n"
++    assert env.execute(command, cwd="/usr")["output"].startswith("/usr ")
++
++
++def test_wisp_timeout_keeps_sandbox(make_env):
++    """A timeout returns the partial output, and files from earlier commands survive it."""
++    env = make_env()
++    env.execute({"command": "echo kept > /file"})
++    result = env.execute({"command": "echo partial; sleep 30"}, timeout=1)
++    assert (result["output"], result["returncode"]) == ("partial\n", -1)
++    assert "timed out after 1 seconds" in result["exception_info"]
++    assert result["extra"]["exception_type"] == "TimeoutExpired"
++    assert env.execute({"command": "cat /file"})["output"] == "kept\n"
++
++
++def test_wisp_environments_are_isolated(make_env):
++    """Environments with the same image share neither changes with each other nor with later ones."""
++    first, second = make_env(), make_env()
++    first.execute({"command": "echo first > /file; rm /etc/debian_version"})
++    second.execute({"command": "echo second > /file"})
++    assert first.execute({"command": "cat /file"})["output"] == "first\n"
++    assert second.execute({"command": "cat /file"})["output"] == "second\n"
++    first.cleanup()
++    assert make_env().execute({"command": "test ! -e /file && test -e /etc/debian_version"})["returncode"] == 0
++
++
++def test_wisp_network(make_env):
++    """Localhost works, everything else is unreachable."""
++    connect = "python3 -c 'import socket; socket.create_connection((\"{}\", {}), 5)'"
++    env = make_env()
++    server = "python3 -m http.server 8000 >/dev/null 2>&1 & sleep 2; "
++    assert env.execute({"command": server + connect.format("localhost", 8000)})["returncode"] == 0
++    assert env.execute({"command": connect.format("1.1.1.1", 443)})["returncode"] == 1
++
++
++def test_wisp_out_of_memory(make_env):
++    """Running out of memory is reported and ends the sandbox."""
++    env = make_env(memory="256MiB", disk="64MiB")
++    result = env.execute({"command": "python3 -c 'bytearray(10**9)'"})
++    assert result["returncode"] == -1
++    assert result["extra"]["exception_type"] == "oom"
++    with pytest.raises(Exception, match="session has ended"):
++        env.execute({"command": "true"})
++
++
++def test_wisp_submission(make_env):
++    env = make_env()
++    with pytest.raises(Submitted) as e:
++        env.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo patch"})
++    assert e.value.messages[0]["extra"] == {"exit_status": "Submitted", "submission": "patch\n"}
++
++
++def test_wisp_unknown_image(tmp_path):
++    """A failed download names the image and leaves nothing in the cache."""
++    with pytest.raises(RuntimeError, match="Error downloading image oci:/does-not-exist"):
++        WispEnvironment(image="oci:/does-not-exist", cache_dir=tmp_path)
++    assert [path.suffix for path in tmp_path.iterdir()] == [".lock"]
