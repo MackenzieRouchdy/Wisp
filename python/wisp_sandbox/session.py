@@ -114,15 +114,19 @@ class Session:
             self._proc.wait(timeout)
         except subprocess.TimeoutExpired:
             self.kill()
-        for thread in self._readers:
-            thread.join(5)
-        for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+        self._release()
         return self.summary
+
+    def _release(self) -> None:
+        """Close the pipes of a ``wisp`` process that has exited."""
+        from .client import _close_pipe
+
+        _close_pipe(self._proc.stdin)
+        for thread, pipe in zip(self._readers, (self._proc.stdout, self._proc.stderr)):
+            thread.join(5)
+            # Closing a pipe that is still being read would block.
+            if not thread.is_alive():
+                _close_pipe(pipe)
 
     def _closed_error(self) -> WispError:
         if self.summary is not None:
@@ -215,6 +219,7 @@ class Session:
         from .client import terminate
 
         terminate(self._proc)
+        self._release()
 
     def __enter__(self) -> "Session":
         return self

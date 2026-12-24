@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import IO, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import results as r
 from .config import Image, PathLike, SandboxConfig, Size, _count, _size, _text, env_flags, merge
@@ -93,6 +93,14 @@ def terminate(proc: "subprocess.Popen[Any]", grace: float = _TERM_SECONDS) -> No
         pass
 
 
+def _close_pipe(pipe: Optional[IO[bytes]]) -> None:
+    if pipe is not None:
+        try:
+            pipe.close()
+        except OSError:
+            pass  # unsent input for a process that has exited
+
+
 def _communicate(argv: List[str], *, stdin: Optional[bytes], timeout: Optional[float]) -> Tuple[int, bytes, bytes]:
     """Run ``wisp`` to completion. Never leaves it running: on any exception,
     including Ctrl-C, it is terminated and reaped before the exception continues."""
@@ -113,6 +121,8 @@ def _communicate(argv: List[str], *, stdin: Optional[bytes], timeout: Optional[f
         ) from None
     except BaseException:
         terminate(proc)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            _close_pipe(pipe)
         raise
     return proc.returncode, out, err
 
