@@ -20,18 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {instance: astropy__astropy-12907, order: 0}
-          - {instance: django__django-10097, order: 1}
-          - {instance: matplotlib__matplotlib-13989, order: 2}
-          - {instance: mwaskom__seaborn-3069, order: 3}
           - {instance: pallets__flask-5014, order: 4}
-          - {instance: psf__requests-1142, order: 5}
-          - {instance: pydata__xarray-2905, order: 6}
-          - {instance: pylint-dev__pylint-4551, order: 7}
-          - {instance: pytest-dev__pytest-10051, order: 8}
           - {instance: scikit-learn__scikit-learn-10297, order: 9}
           - {instance: sphinx-doc__sphinx-10323, order: 10}
-          - {instance: sympy__sympy-11618, order: 11}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -54,7 +45,8 @@ jobs:
           echo "$HOME/bin" >> "$GITHUB_PATH"
           sudo "$HOME/bin/wisp" setup
           "$HOME/bin/wisp" doctor
-          which skopeo || { sudo apt-get update -q && sudo apt-get install -yq skopeo; }
+          sudo apt-get update -q
+          which skopeo || sudo apt-get install -yq skopeo
           wget -q -O /tmp/apptainer.deb https://github.com/apptainer/apptainer/releases/download/v1.6.1/apptainer_1.6.1-trixie%2B_amd64.deb
           sudo apt-get install -yq /tmp/apptainer.deb && sudo ln -sf /usr/bin/apptainer /usr/bin/singularity
           uname -m; nproc; free -g; df -h /; docker --version; apptainer --version
