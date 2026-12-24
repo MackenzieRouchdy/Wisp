@@ -2,7 +2,7 @@
 
 Run untrusted code in [Wisp](https://github.com/MackenzieRouchdy/Wisp), a rootless Linux sandbox, from
 Python. The SDK drives the `wisp` binary and reads the JSON described in
-[PROTOCOL.md](../PROTOCOL.md). All isolation is enforced by the binary; the SDK
+[PROTOCOL.md](https://github.com/MackenzieRouchdy/Wisp/blob/main/PROTOCOL.md). All isolation is enforced by the binary; the SDK
 adds none and takes none away.
 
 - Python 3.11 or newer, standard library only.
@@ -13,11 +13,11 @@ adds none and takes none away.
 
 ## Install
 
-Not on PyPI yet. From a checkout:
-
 ```sh
-pip install ./python
+pip install wisp-sandbox
 ```
+
+Or from a checkout of the repository: `pip install ./python`.
 
 The SDK needs the `wisp` binary. It looks for an explicit `path=`, then
 `$WISP_BIN`, then `wisp` on `PATH`. To download a release and check it
@@ -30,7 +30,8 @@ path = wisp.install("v0.3.0", "/opt/wisp")   # returns /opt/wisp/wisp
 
 Then run `wisp doctor` once to check the host; it names the fix for anything
 missing. `wisp doctor` needs Wisp 0.3.0, which also gets its own cgroup from
-systemd. With 0.2.0, or without systemd, pass `cgroup_parent=`; see [RESOURCE_LIMITS.md](../RESOURCE_LIMITS.md).
+systemd. With 0.2.0, or without systemd, pass `cgroup_parent=`; see
+[RESOURCE_LIMITS.md](https://github.com/MackenzieRouchdy/Wisp/blob/main/RESOURCE_LIMITS.md).
 
 ## Use
 
@@ -96,6 +97,8 @@ Exceptions mean Wisp itself could not do what was asked. All derive from
   anything left by a crash.
 
 ## Tests
+
+From a checkout of the repository:
 
 ```sh
 cd python/tests && python3 -m unittest      # any OS: a fake wisp replays ../protocol/examples

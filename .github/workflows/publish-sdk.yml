@@ -1,0 +1,94 @@
+name: Publish Python SDK
+
+# Push a tag such as python-v0.1.0 to publish python/ to PyPI as wisp-sandbox.
+# The upload waits for approval in the `pypi` environment, whose required
+# reviewers are set in the repository settings. PyPI trusts this workflow file
+# and environment by name (trusted publishing), so there is no token to store.
+# Pull requests that touch the SDK build and test the packages, and stop there.
+on:
+  push:
+    tags: ['python-v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths: ['python/**', 'protocol/**', 'LICENSE-*', '.github/workflows/publish-sdk.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-sdk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and test the packages
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # The oldest version the SDK supports.
+          python-version: '3.11'
+      - name: Check the version, license copies and README links
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' python/pyproject.toml)
+          if ! grep -qxF "__version__ = \"$version\"" python/wisp_sandbox/__init__.py; then
+            echo "::error::pyproject.toml says $version but wisp_sandbox.__version__ differs"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "python-v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+          cmp LICENSE-MIT python/LICENSE-MIT
+          cmp LICENSE-APACHE python/LICENSE-APACHE
+          # PyPI shows this README outside the repository, where relative links break.
+          if grep -nF '](../' python/README.md; then
+            echo "::error::python/README.md has relative links"
+            exit 1
+          fi
+      - name: Build
+        run: |
+          python -m pip install build==1.6.1 twine==7.0.0
+          python -m build python
+          python -m twine check --strict python/dist/*
+      # The tests are copied away from the source so that they import the
+      # installed package. The source package is built and tested the same way.
+      - name: Test the wheel and the source package
+        run: |
+          mkdir -p "$RUNNER_TEMP/check/python"
+          cp -r python/tests "$RUNNER_TEMP/check/python/tests"
+          cp -r protocol "$RUNNER_TEMP/check/protocol"
+          for package in "$PWD"/python/dist/*.whl "$PWD"/python/dist/*.tar.gz; do
+            venv=$(mktemp -d)
+            python -m venv "$venv"
+            "$venv/bin/pip" install "$package"
+            (cd "$RUNNER_TEMP/check/python/tests"
+             "$venv/bin/python" -c 'import support, wisp_sandbox as w; print(w.__file__); assert "site-packages" in w.__file__'
+             "$venv/bin/python" -W error::ResourceWarning -m unittest)
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-packages
+          path: python/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/wisp-sandbox/
+    permissions:
+      id-token: write # lets PyPI verify that this workflow is the publisher
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-packages
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
