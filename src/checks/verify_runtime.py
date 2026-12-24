@@ -403,7 +403,7 @@ def run_checks(binary, base, parent):
             assert not suite.groups() and not suite.storage()
             passed('workdir, explicit env, and structured JSON reporting across exit, export, OOM, timeout, and symlink checks')
             invoke(['/bin/sh', '-c', '''set -eu
-                test "$(ls /dev)" = "$(printf 'null\nrandom\nurandom\nzero')"
+                test "$(ls /dev)" = "$(printf 'fd\nnull\nrandom\nshm\nstderr\nstdin\nstdout\nurandom\nzero')"
                 for d in null zero random urandom; do test -c /dev/$d; done
                 printf discarded > /dev/null
                 test "$(wc -c < /dev/null)" -eq 0
@@ -413,7 +413,19 @@ def run_checks(binary, base, parent):
                 printf changed > /etc/alpine-release
                 mkdir /run-only; touch /run-only/file; chmod 000 /run-only
             '''], flags=['--writable', '/'])
-            invoke(['/bin/sh', '-c', 'test ! -e /run-only && ! grep -q changed /etc/alpine-release'])
+            # Standard-stream links and shared memory, without any --writable option.
+            p = invoke(['/bin/sh', '-c', '''set -eu
+                echo out > /dev/stdout; echo err > /dev/stderr
+                test "$(echo in | cat /dev/stdin)" = in
+                test "$(echo in | cat /dev/fd/0)" = in
+                echo data > /dev/shm/file; test "$(cat /dev/shm/file)" = data
+                printf '#!/bin/sh\n' > /dev/shm/run; chmod +x /dev/shm/run; ! /dev/shm/run 2>/dev/null
+                ! touch /dev/new 2>/dev/null
+                ! ln -sf /tmp /dev/fd 2>/dev/null
+                ! dd if=/dev/zero of=/dev/shm/big bs=1M count=3 2>/dev/null
+            '''], flags=['--disk', '2MiB'])
+            assert p.stdout == 'out\n' and p.stderr.startswith('err\n'), (p.stdout, p.stderr)
+            invoke(['/bin/sh', '-c', 'test ! -e /dev/shm/file && test ! -e /run-only && ! grep -q changed /etc/alpine-release'])
             assert snapshot(rootfs) == baseline
             passed('minimal devices, disposable changes, and unchanged base')
 

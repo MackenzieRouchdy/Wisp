@@ -11,6 +11,12 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- Sandboxes now have `/dev/shm`, `/dev/fd`, `/dev/stdin`, `/dev/stdout` and
+  `/dev/stderr`. Without them, Python's `multiprocessing` and shell process
+  substitution failed. `/dev/shm` counts against `--disk`.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

@@ -167,6 +167,7 @@ fn apply_landlock(writable: &[PathBuf], allow_exec: &[PathBuf], proxy_only: Opti
     for device in ["null", "zero", "random", "urandom"] {
         landlock_rule(&ruleset, &Path::new("/dev").join(device), WRITE_DEVICE)?;
     }
+    landlock_rule(&ruleset, Path::new("/dev/shm"), WRITE_DIR_NO_EXEC)?;
     if let Some(port) = proxy_only {
         let rule = PortRule { access: CONNECT_TCP, port: port.into() };
         sys::checked(unsafe { sys::syscall(sys::SYS_LANDLOCK_ADD, ruleset.as_raw_fd(), 2_u32, &rule, 0_u32) },
