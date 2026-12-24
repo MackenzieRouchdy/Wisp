@@ -80,6 +80,21 @@ class Sessions(FakeWispTest):
             with s:
                 raise KeyboardInterrupt
         self.assertIsNotNone(s._proc.poll())
+        self.assert_pipes_closed(s)
+
+    def test_kill_closes_the_pipes_and_ends_the_session(self):
+        s = self.wisp().session(rootfs="/r")
+        s.exec(["/bin/true"])
+        s.kill()
+        self.assert_pipes_closed(s)
+        s.kill()  # safe to repeat
+        self.assertTrue(s.closed)
+        with self.assertRaises(wisp.WispError):
+            s.exec(["/bin/true"])
+
+    def assert_pipes_closed(self, s):
+        for name in ("stdin", "stdout", "stderr"):
+            self.assertTrue(getattr(s._proc, name).closed, name)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -29,6 +30,24 @@ class Discovery(FakeWispTest):
                 mock.patch.object(sys, "platform", "darwin"):
             with self.assertRaises(wisp.UnsupportedPlatformError):
                 wisp.Wisp(self.binary)
+
+
+class Interrupt(FakeWispTest):
+    def test_interrupted_run_leaves_no_process_or_pipes(self):
+        w = self.wisp()
+        started = []
+
+        def interrupted(proc, *args, **kwargs):
+            started.append(proc)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(subprocess.Popen, "communicate", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                w.run(["/bin/cat"], rootfs="/r", stdin=b"x")
+        (proc,) = started
+        self.assertIsNotNone(proc.poll())
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(pipe.closed)
 
 
 class Compatibility(FakeWispTest):

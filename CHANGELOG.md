@@ -17,6 +17,12 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
   `python-vX.Y.Z` tag. The SDK has its own version number. Its packages now
   include the license texts.
 
+### Fixed
+
+- Python SDK: Ctrl-C during a command or session, and `Session.kill()`, now
+  close the pipes to the stopped `wisp` process at once. Before, they stayed
+  open until Python freed the object.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
