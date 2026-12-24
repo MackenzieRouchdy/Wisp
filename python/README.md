@@ -25,7 +25,7 @@ against the release's `SHA256SUMS`:
 
 ```python
 import wisp_sandbox as wisp
-path = wisp.install("v0.4.0", "/opt/wisp")   # returns /opt/wisp/wisp
+path = wisp.install("v0.4.1", "/opt/wisp")   # returns /opt/wisp/wisp
 ```
 
 Then run `wisp doctor` once to check the host; it names the fix for anything

@@ -41,7 +41,7 @@ from .results import (
 )
 from .session import Session
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "MIN_WISP_VERSION",
