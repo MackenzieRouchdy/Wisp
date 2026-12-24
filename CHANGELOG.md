@@ -11,6 +11,8 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - `wisp doctor`: tests everything Wisp needs from the host, starts a real
@@ -25,8 +27,8 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 - `python/`: `wisp-sandbox`, a Python SDK (Python 3.11+, no dependencies) that
   drives the `wisp` binary through the interface in PROTOCOL.md: one-shot
   runs, sessions, detached sessions, image import, recovery, and a verified
-  release download. It requires Wisp 0.2.0 or newer. See
-  [python/README.md](python/README.md).
+  release download. It requires Wisp 0.2.0 or newer. It is not on PyPI yet;
+  install it from a checkout. See [python/README.md](python/README.md).
 - CI runs the SDK's unit tests on Python 3.11 and 3.14, and its integration
   tests against the real binary in the kernel security job on x86-64 and
   ARM64, with both the runner's Python and Python 3.11.
@@ -129,5 +131,6 @@ exact binary.
   bubblewrap, and HumanEval+, MBPP+, BigCodeBench and CodeContests grading
   harnesses. See [BENCHMARKS.md](BENCHMARKS.md).
 
+[0.3.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.3.0
 [0.2.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.2.0
 [0.1.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.1.0

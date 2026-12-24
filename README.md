@@ -107,7 +107,7 @@ kernel security suite run against that exact binary (its `binary_sha256` field
 names the binary it tested), and `SHA256SUMS` covers every file:
 
 ```sh
-version=v0.2.0 arch=$(uname -m)   # x86_64 or aarch64
+version=v0.3.0 arch=$(uname -m)   # x86_64 or aarch64
 base=https://github.com/MackenzieRouchdy/Wisp/releases/download/$version
 curl -fLO "$base/wisp-$version-$arch-linux.tar.gz" -fLO "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS

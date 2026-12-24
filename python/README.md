@@ -25,13 +25,12 @@ against the release's `SHA256SUMS`:
 
 ```python
 import wisp_sandbox as wisp
-path = wisp.install("v0.2.0", "/opt/wisp")   # returns /opt/wisp/wisp
+path = wisp.install("v0.3.0", "/opt/wisp")   # returns /opt/wisp/wisp
 ```
 
 Then run `wisp doctor` once to check the host; it names the fix for anything
-missing. From the first release with `wisp doctor` (after 0.2.0), Wisp gets its
-own cgroup from systemd. With 0.2.0, or without systemd, pass `cgroup_parent=`;
-see [RESOURCE_LIMITS.md](../RESOURCE_LIMITS.md).
+missing. `wisp doctor` needs Wisp 0.3.0, which also gets its own cgroup from
+systemd. With 0.2.0, or without systemd, pass `cgroup_parent=`; see [RESOURCE_LIMITS.md](../RESOURCE_LIMITS.md).
 
 ## Use
 
