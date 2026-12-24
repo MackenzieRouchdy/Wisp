@@ -11,12 +11,15 @@ each release needs a `## [X.Y.Z]` heading here before it is tagged.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
 - `--loopback on|off`: whether programs inside a sandbox can reach each other
   over localhost, independent of `--net`. The defaults are unchanged: off with
   `--net deny`, on with `--net proxy`. `wisp --version --json` lists the
-  `loopback` feature, and the Python SDK has `Network(loopback=...)`.
+  `loopback` feature, and the Python SDK has `Network(loopback=...)` from
+  `wisp-sandbox` 0.2.0.
 - A workflow that publishes the Python SDK to PyPI as `wisp-sandbox` from a
   `python-vX.Y.Z` tag. The SDK has its own version number. Its packages now
   include the license texts.
@@ -147,6 +150,7 @@ exact binary.
   bubblewrap, and HumanEval+, MBPP+, BigCodeBench and CodeContests grading
   harnesses. See [BENCHMARKS.md](BENCHMARKS.md).
 
+[0.4.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.4.0
 [0.3.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.3.0
 [0.2.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.2.0
 [0.1.0]: https://github.com/MackenzieRouchdy/Wisp/releases/tag/v0.1.0

@@ -25,7 +25,7 @@ against the release's `SHA256SUMS`:
 
 ```python
 import wisp_sandbox as wisp
-path = wisp.install("v0.3.0", "/opt/wisp")   # returns /opt/wisp/wisp
+path = wisp.install("v0.4.0", "/opt/wisp")   # returns /opt/wisp/wisp
 ```
 
 Then run `wisp doctor` once to check the host; it names the fix for anything
@@ -58,7 +58,7 @@ w.run(["python3", "-V"], rootfs=image)    # also applies the image's env, workdi
 
 `run`, `session` and `start` take a `SandboxConfig`, or its fields as keyword
 arguments: `limits` (`Limits`), `network` (`Network`, default deny; `Network(loopback=True)` lets programs
-in the sandbox talk to each other over localhost), `env`,
+in the sandbox talk to each other over localhost and needs Wisp 0.4.0), `env`,
 `workdir`, `writable`, `readonly`, `allow_cmd`, `inputs`, `exports`,
 `export_rootfs`, `eval` (`Eval`), `cgroup_parent` and `state_dir`.
 
