@@ -1,10 +1,10 @@
 # Benchmark status
 
 The first benchmark runner measures sequential command execution plus teardown
-for Wisp, nsjail, and bubblewrap. No comparative performance results have been
-published. Wisp is experimental; reduced startup time or runner overhead has
-not yet been established. Development-VM runs validate the harness and must not
-be presented as bare-metal performance results.
+for Wisp, nsjail, and bubblewrap. Results against bubblewrap from a development
+VM are in [docs/RESULTS.md](docs/RESULTS.md); no nsjail or bare-metal results
+have been published. Wisp is experimental, and development-VM results must not
+be presented as bare-metal performance.
 
 ## Run the latency comparison
 
