@@ -10,7 +10,7 @@ Wisp unpacks a container image once, then starts a fresh sandbox from it for eac
 task. It needs no daemon and does not run as root. Sandboxes have no network
 access unless you list the hosts they may reach.
 
-<!-- TODO: terminal GIF: wisp doctor, a run, a blocked network request -->
+![Terminal demo: a script runs in a sandbox, its network request is blocked, one allowed host works, and deleted files are back in the next sandbox](docs/demo.gif)
 
 > **Experimental.** Wisp shares the host's Linux kernel and has not had an
 > independent security review. Do not rely on it to separate hostile tenants.
