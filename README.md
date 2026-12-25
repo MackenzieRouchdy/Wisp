@@ -89,12 +89,24 @@ exception. See the [Python SDK docs](python/README.md).
 
 | | Wisp | Docker | bubblewrap | gVisor (`runsc`) |
 | --- | --- | --- | --- | --- |
-| Needs a daemon | No | Yes | No | Not itself; often run through Docker |
-| Runs container images | Yes, after import | Yes | No | Yes, as an OCI runtime |
-| Network by default | Off | On | Shared with host | Set by the container setup |
-| Built-in resource limits | Yes | Yes, opt-in | No | Yes, through OCI config |
-| Extra layer between workload and host kernel | No | No | No | **Yes** |
+| Needs a daemon | No | Yes | No | Not itself; often used through Docker |
+| Runs without root | Yes; some hosts need one-time setup as root | In [rootless mode][docker-rootless] | Yes | [Yes, with limitations][gvisor-rootless] |
+| Runs container images | Yes, after import | Yes | No | Through Docker or similar; alone, it runs [unpacked bundles][gvisor-oci] |
+| Network by default | Off | [On][docker-network] | Shared with host | Own network stack; access depends on setup |
+| CPU, memory and process limits | On by default | [Off by default][docker-limits] | No | Through cgroups, set by the container config |
+| Separate kernel between workload and host | No | No | No | [**Yes**][gvisor-kernel] |
 | Maturity | **New, experimental** | Established | Established | Established |
+
+bubblewrap is a toolkit for building sandboxes, so its protections [depend on the
+options you pass][bubblewrap-security].
+
+[docker-rootless]: https://docs.docker.com/engine/security/rootless/
+[docker-network]: https://docs.docker.com/engine/network/
+[docker-limits]: https://docs.docker.com/engine/containers/resource_constraints/
+[gvisor-rootless]: https://gvisor.dev/docs/user_guide/rootless/
+[gvisor-oci]: https://gvisor.dev/docs/user_guide/quick_start/oci/
+[gvisor-kernel]: https://gvisor.dev/docs/
+[bubblewrap-security]: https://github.com/containers/bubblewrap#sandbox-security
 
 **Choose something else if** you need strong isolation from hostile code (gVisor
 or a VM), image builds or registry pulls (Docker or Podman), or macOS or Windows
