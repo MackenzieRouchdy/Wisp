@@ -88,8 +88,9 @@ file descriptors are closed.
   could do anyway). Either way, import only images from sources you trust
   enough to run. Images are read from disk only.
 - There is no image registry/build service, OCI lifecycle conformance claim,
-  broad image compatibility matrix, production security review, or published
-  performance result yet.
+  broad image compatibility matrix, or production security review. Published
+  performance results come from virtual machines only; bare metal has not been
+  measured.
 
 Keep hostile experiments on dedicated test machines until the remaining review,
 portability testing, and adversarial coverage support a stronger claim.
